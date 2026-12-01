@@ -1,0 +1,25 @@
+name: AirDrum
+options:
+  bundleIdPrefix: com.sorakana
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    GENERATE_INFOPLIST_FILE: YES
+    INFOPLIST_KEY_NSCameraUsageDescription: "AirDrumはカメラで体の動きを認識し、ドラム演奏の音を再生するために使用します。"
+    INFOPLIST_KEY_UILaunchScreen_Generation: YES
+    INFOPLIST_KEY_UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+targets:
+  AirDrum:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/AirDrum
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.sorakana.airdrum

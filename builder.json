@@ -1,0 +1,20 @@
+{
+  "project": "AirDrum",
+  "platform": "ios",
+  "github": {
+    "owner": "Sorakana-jp",
+    "repo": "drum-app"
+  },
+  "provider": "github",
+  "codemagic": {},
+  "bitrise": {},
+  "ios": {
+    "scheme": "AirDrum"
+  },
+  "flutter": {
+    "watch": {}
+  },
+  "reactNative": {},
+  "kmp": {},
+  "mobai": {}
+}
