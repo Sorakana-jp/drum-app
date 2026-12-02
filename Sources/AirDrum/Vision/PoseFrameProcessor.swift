@@ -17,6 +17,11 @@ final class PoseFrameProcessor: ObservableObject {
     @Published private(set) var cameraPosition: AVCaptureDevice.Position = .front
     @Published private(set) var latestCandidates: [HitCandidate] = []
 
+    /// Most recent raw camera buffer and the Vision orientation used
+    /// with it, kept for calibration-time ankle image-feature debug
+    /// readouts (see CalibrationView/HitDetector.footFeatures).
+    private(set) var latestPixelBuffer: CVPixelBuffer?
+    private(set) var latestOrientation: CGImagePropertyOrientation = .leftMirrored
     let cameraController = CameraController()
     let hitDetector = HitDetector()
     private let poseDetector = PoseDetector()
@@ -68,7 +73,7 @@ extension PoseFrameProcessor: CameraControllerDelegate {
             let orientation: CGImagePropertyOrientation = currentPosition == .front ? .leftMirrored : .right
             let pose = self.poseDetector.detectBody(in: pixelBuffer, orientation: orientation)
             let finishedAt = CACurrentMediaTime()
-            let candidates = pose.map { self.hitDetector.ingest(pose: $0, time: finishedAt) } ?? []
+            let candidates = pose.map { self.hitDetector.ingest(pose: $0, pixelBuffer: pixelBuffer, orientation: orientation, time: finishedAt) } ?? []
             self.isDetecting = false
 
             DispatchQueue.main.async {
@@ -78,6 +83,8 @@ extension PoseFrameProcessor: CameraControllerDelegate {
             }
             DispatchQueue.main.async {
                 self.latestCandidates = candidates
+                self.latestPixelBuffer = pixelBuffer
+                self.latestOrientation = orientation
             }
         }
     }

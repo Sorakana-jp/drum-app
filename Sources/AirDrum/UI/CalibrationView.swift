@@ -56,7 +56,11 @@ struct CalibrationView: View {
         .onReceive(processor.$latestPose) { pose in
             guard mode == .calibrating else { return }
             session.updateBodyVisibility(pose: pose)
-            session.ingestAnklePose(pose)
+            session.ingestAnkleFrame(
+                pose: pose,
+                pixelBuffer: processor.latestPixelBuffer,
+                orientation: processor.latestOrientation
+            )
         }
         .onReceive(processor.$latestCandidates) { candidates in
             guard mode == .calibrating else { return }
@@ -210,10 +214,12 @@ struct CalibrationView: View {
     }
 
     /// Live numeric/visual readout of the ankle tracking state, so it's
-    /// obvious whether the camera is seeing foot movement at all versus
-    /// the threshold just being off. `liftAmount` is in normalized
-    /// Vision units (screen-height fractions); `liftDeadband` in
-    /// CalibrationSession is 0.035, shown here as the "lifted" line.
+    /// obvious whether the camera is seeing the foot's APPEARANCE change
+    /// at all (approach "A" — see FootROIAnalyzer.swift) versus the
+    /// threshold just being off. `deviation` is how different the
+    /// current frame's foot-region brightness/texture looks from the
+    /// calibrated resting baseline; CalibrationSession's liftDeadband
+    /// (8) is the bar for counting as "lifted".
     private var ankleDebugView: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let info = session.ankleDebugInfo {
@@ -225,12 +231,12 @@ struct CalibrationView: View {
                         Color.white.opacity(0.15)
                         Capsule()
                             .fill(info.isLifted ? Color.yellow : Color.green)
-                            .frame(height: max(4, min(geo.size.height, geo.size.height * (0.5 + info.liftAmount * 6))))
+                            .frame(height: max(4, min(geo.size.height, geo.size.height * (info.deviation / 40))))
                     }
                 }
                 .frame(width: 40, height: 80)
                 .cornerRadius(6)
-                Text(String(format: "liftAmount: %.3f", info.liftAmount))
+                Text(String(format: "deviation: %.1f (resting luma: %.1f)", info.deviation, info.restingLuma))
                     .font(.system(.caption2, design: .monospaced))
                     .foregroundColor(.white.opacity(0.6))
             } else {

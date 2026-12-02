@@ -4,9 +4,9 @@ import QuartzCore
 import Vision
 
 struct AnkleDebugInfo {
-    let currentY: CGFloat
-    let restingReferenceY: CGFloat
-    let liftAmount: CGFloat // currentY - restingReferenceY, can be negative
+    let currentLuma: CGFloat
+    let restingLuma: CGFloat
+    let deviation: CGFloat // how far current features are from resting
     let isLifted: Bool
 }
 
@@ -32,14 +32,18 @@ struct AnkleDebugInfo {
 ///   swing's HitCandidate (position + direction + speed, from
 ///   SwingTracker) is recorded, then averaged/analyzed into the pad's
 ///   calibrated position, swing direction, direction tolerance, and
-///   per-person speed threshold (A + C — see PadCalibration).
-/// - ANKLE pads: the user taps the pedal `samplesPerPad` times. Rather
-///   than averaging a HitCandidate's position (an ankle's horizontal
-///   position barely moves — only its height does, and that's what
-///   PedalTracker's position-based detector actually needs), this
-///   tracks the ankle's resting height going in and its peak RAISED
-///   height during each tap, and calibrates PedalTracker's
-///   resting/raised range directly (B1).
+///   per-person speed threshold (adaptive calibration — see
+///   PadCalibration).
+/// - ANKLE pads: the user taps the pedal `samplesPerPad` times. A real
+///   seated tap (heel down, toes up) barely moves the ANKLE JOINT's own
+///   coordinates — confirmed on-device via screen recording — so this
+///   does NOT track ankle position. Instead (approach "A", see
+///   FootROIAnalyzer.swift) it samples the CAMERA IMAGE around the
+///   ankle and tracks how much that region's own appearance (brightness
+///   pattern) deviates from a calibrated resting baseline, since
+///   lifting the toes swings the sole of the foot into view right there
+///   — a real, large local image change independent of joint
+///   coordinates.
 final class CalibrationSession: ObservableObject {
     enum Phase: Equatable {
         case waitingForFullBody
@@ -53,11 +57,9 @@ final class CalibrationSession: ObservableObject {
     /// Joints currently failing the visibility check, for on-screen
     /// feedback (e.g. "手首が見えていません") while waiting.
     @Published private(set) var missingJoints: [VNHumanBodyPoseObservation.JointName] = []
-    /// Live debug readout while recording an ANKLE pad: the ankle's raw
-    /// Y right now, the resting reference it's being compared against,
-    /// and whether it currently counts as "lifted" — lets the
-    /// calibration screen show whether foot movement is being seen at
-    /// all, instead of guessing blind when nothing triggers.
+    /// Live debug readout while recording an ANKLE pad: lets the
+    /// calibration screen show whether foot-appearance change is being
+    /// seen at all, instead of guessing blind when nothing triggers.
     @Published private(set) var ankleDebugInfo: AnkleDebugInfo?
 
     /// Pads to calibrate, in guided order. Defaults to the M2 MVP scope.
@@ -89,36 +91,31 @@ final class CalibrationSession: ObservableObject {
     // Wrist sample accumulation (position + direction + speed per hit).
     private var wristSamples: [HitCandidate] = []
 
-    // Ankle sample accumulation: resting height observed just before each
-    // lift, and the peak height reached during that lift.
+    // Ankle (image-feature) sample accumulation: the resting feature
+    // baseline observed just before each lift, and the peak deviation
+    // reached during that lift.
     //
-    // The resting reference is an EMA (slow-moving average) of the
-    // ankle's Y position, NOT "whatever Y we last saw" — tracking the
-    // raw last value meant ordinary Vision jitter (a point blipping
-    // down by a hundredth or two between frames, which is completely
-    // normal) constantly stomped the reference right as a real lift was
-    // starting, so a genuine foot-raise rarely accumulated enough rise
-    // above "resting" to ever register. The EMA only drifts slowly, so
+    // The resting baseline is an EMA (slow-moving average) of the
+    // region's own features, NOT "whatever we last saw" — tracking the
+    // raw last value would let ordinary per-frame noise (lighting
+    // flicker, tiny posture shifts) constantly re-anchor the baseline
+    // right as a real lift was starting. The EMA only drifts slowly, so
     // it stays put during a real (faster) lift and only re-settles once
     // the foot has actually been back down for a bit.
-    private var restingReferenceY: CGFloat?
+    private let footROIAnalyzer = FootROIAnalyzer()
+    private var restingFeatures: FootROIAnalyzer.Features?
     private let restingEMAAlpha: CGFloat = 0.06
-    private var currentAnklePeakY: CGFloat?
+    private var currentPeakDeviation: CGFloat?
     private var isCurrentlyLifted = false
-    private var ankleRestingSamples: [CGFloat] = []
-    private var anklePeakLiftSamples: [CGFloat] = []
+    private var ankleRestingLumaSamples: [CGFloat] = []
+    private var ankleRestingEdgeSamples: [CGFloat] = []
+    private var anklePeakDeviationSamples: [CGFloat] = []
 
-    /// How far above the resting reference (in normalized Vision
-    /// coordinates) counts as a genuine lift, not jitter. Seated pedal
-    /// taps are small, but on-device testing showed single-frame jitter
-    /// alone frequently exceeded a 0.01 band — this is intentionally
-    /// much larger.
-    private let liftDeadband: CGFloat = 0.035
+    /// How different from resting (same units as
+    /// FootLiftTracker.deviation) counts as a genuine lift, not noise.
+    private let liftDeadband: CGFloat = 8
     /// How far back down from the peak (as a fraction of that tap's own
-    /// peak-above-rest) counts as "landed". Doesn't require returning
-    /// all the way to restingReferenceY, since a fast real tap often
-    /// doesn't settle back to the exact previous resting height before
-    /// the next one starts.
+    /// peak deviation) counts as "landed".
     private let landFraction: CGFloat = 0.5
 
     private var currentIndex = 0
@@ -224,7 +221,7 @@ final class CalibrationSession: ObservableObject {
     /// current pad's eligible joints are considered; others are ignored
     /// (lets calibration run safely even while other limbs move). Ankle
     /// candidates are ignored here — ankle pads are calibrated from raw
-    /// pose frames instead, via `ingestAnklePose` below.
+    /// camera frames instead, via `ingestAnkleFrame` below.
     func ingest(candidates: [HitCandidate]) {
         guard case .recording(let pad, let collected, let needed) = phase else { return }
         guard !ankleJoints.contains(where: pad.eligibleJoints.contains) else { return }
@@ -240,13 +237,17 @@ final class CalibrationSession: ObservableObject {
         }
     }
 
-    // MARK: - Recording: ankle pads (raw pose, position-based)
+    // MARK: - Recording: ankle pads (camera image features)
 
-    /// Feed every live pose frame in while recording an ANKLE pad (kick /
-    /// hihat pedal). Tracks each lift-then-return as one "tap" sample:
-    /// the (EMA-smoothed) resting Y just before the foot lifted, and the
-    /// peak Y it reached during that lift.
-    func ingestAnklePose(_ pose: BodyPoseFrame?) {
+    /// Feed every live camera frame (+ pose, for the ankle's current
+    /// location) in while recording an ANKLE pad (kick / hihat pedal).
+    /// Tracks each lift-then-return as one "tap" sample: the
+    /// (EMA-smoothed) resting image features just before the foot
+    /// lifted, and the peak deviation reached during that lift.
+    ///
+    /// `orientation` must be the exact value PoseDetector used for this
+    /// same `pixelBuffer` — see FootROIAnalyzer.extractFeatures.
+    func ingestAnkleFrame(pose: BodyPoseFrame?, pixelBuffer: CVPixelBuffer?, orientation: CGImagePropertyOrientation) {
         guard case .recording(let pad, let collected, let needed) = phase else {
             ankleDebugInfo = nil
             return
@@ -255,47 +256,49 @@ final class CalibrationSession: ObservableObject {
             ankleDebugInfo = nil
             return
         }
-        guard let pose, let point = pose.points[joint] else {
-            // Joint not visible this frame; don't update the resting
-            // reference from missing data, but keep showing the last
-            // known debug state rather than blanking it out on a single
-            // dropped frame.
+        guard let pose, let point = pose.points[joint], let pixelBuffer else {
+            // Joint/frame not available this tick; keep showing the
+            // last known debug state rather than blanking it on a
+            // single dropped frame.
             return
         }
-        let y = point.location.y
-
-        guard let reference = restingReferenceY else {
-            restingReferenceY = y
-            ankleDebugInfo = AnkleDebugInfo(currentY: y, restingReferenceY: y, liftAmount: 0, isLifted: false)
+        guard let features = footROIAnalyzer.extractFeatures(from: pixelBuffer, normalizedCenter: point.location, orientation: orientation) else {
             return
         }
 
-        let liftAmount = y - reference
+        guard let reference = restingFeatures else {
+            restingFeatures = features
+            ankleDebugInfo = AnkleDebugInfo(currentLuma: features.meanLuma, restingLuma: features.meanLuma, deviation: 0, isLifted: false)
+            return
+        }
+
+        let deviation = abs(features.meanLuma - reference.meanLuma) + abs(features.edgeEnergy - reference.edgeEnergy) * 2
 
         if !isCurrentlyLifted {
-            if liftAmount >= liftDeadband {
-                // Genuine lift started.
+            if deviation >= liftDeadband {
                 isCurrentlyLifted = true
-                currentAnklePeakY = y
+                currentPeakDeviation = deviation
             } else {
-                // Still resting (within jitter band): let the reference
-                // slowly track the foot's actual resting height.
-                restingReferenceY = restingEMAAlpha * y + (1 - restingEMAAlpha) * reference
+                // Still resting (within noise band): let the baseline
+                // slowly track the foot's actual resting appearance
+                // (e.g. slow lighting drift).
+                restingFeatures = FootROIAnalyzer.Features(
+                    meanLuma: restingEMAAlpha * features.meanLuma + (1 - restingEMAAlpha) * reference.meanLuma,
+                    edgeEnergy: restingEMAAlpha * features.edgeEnergy + (1 - restingEMAAlpha) * reference.edgeEnergy
+                )
             }
         } else {
-            let peakY = max(currentAnklePeakY ?? y, y)
-            currentAnklePeakY = peakY
-            let peakLift = peakY - reference
+            let peak = max(currentPeakDeviation ?? deviation, deviation)
+            currentPeakDeviation = peak
 
             // Landed once we've fallen back far enough from this tap's
-            // own peak (relative drop), not necessarily all the way to
-            // the old resting reference.
-            if y <= reference + peakLift * (1 - landFraction) {
-                ankleRestingSamples.append(reference)
-                anklePeakLiftSamples.append(peakY)
+            // own peak deviation.
+            if deviation <= peak * (1 - landFraction) {
+                ankleRestingLumaSamples.append(reference.meanLuma)
+                ankleRestingEdgeSamples.append(reference.edgeEnergy)
+                anklePeakDeviationSamples.append(peak)
                 isCurrentlyLifted = false
-                currentAnklePeakY = nil
-                restingReferenceY = restingEMAAlpha * y + (1 - restingEMAAlpha) * reference
+                currentPeakDeviation = nil
 
                 let newCollected = collected + 1
                 if newCollected >= needed {
@@ -307,9 +310,9 @@ final class CalibrationSession: ObservableObject {
         }
 
         ankleDebugInfo = AnkleDebugInfo(
-            currentY: y,
-            restingReferenceY: restingReferenceY ?? reference,
-            liftAmount: liftAmount,
+            currentLuma: features.meanLuma,
+            restingLuma: restingFeatures?.meanLuma ?? reference.meanLuma,
+            deviation: deviation,
             isLifted: isCurrentlyLifted
         )
     }
@@ -346,10 +349,11 @@ final class CalibrationSession: ObservableObject {
 
     private func clearInProgressSamples() {
         wristSamples.removeAll()
-        ankleRestingSamples.removeAll()
-        anklePeakLiftSamples.removeAll()
-        restingReferenceY = nil
-        currentAnklePeakY = nil
+        ankleRestingLumaSamples.removeAll()
+        ankleRestingEdgeSamples.removeAll()
+        anklePeakDeviationSamples.removeAll()
+        restingFeatures = nil
+        currentPeakDeviation = nil
         isCurrentlyLifted = false
         ankleDebugInfo = nil
     }
@@ -361,8 +365,8 @@ final class CalibrationSession: ObservableObject {
         // Average direction: average the unit vectors, then re-normalize.
         // A consistent swing direction keeps this close to unit length;
         // an inconsistent one shrinks it, which also feeds directly into
-        // the tolerance cone below (C: adapt to how consistent the user
-        // actually was, not a fixed guess).
+        // the tolerance cone below (adaptive calibration — adapt to how
+        // consistent the user actually was, not a fixed guess).
         let directionSum = wristSamples.reduce(CGVector.zero) { partial, sample in
             CGVector(dx: partial.dx + sample.direction.dx, dy: partial.dy + sample.direction.dy)
         }
@@ -405,15 +409,23 @@ final class CalibrationSession: ObservableObject {
     }
 
     private func finalizeAnklePad(_ pad: DrumPad, joint: VNHumanBodyPoseObservation.JointName) {
-        let restingY = ankleRestingSamples.reduce(0, +) / CGFloat(max(ankleRestingSamples.count, 1))
-        let raisedY = anklePeakLiftSamples.reduce(0, +) / CGFloat(max(anklePeakLiftSamples.count, 1))
+        let restingLuma = ankleRestingLumaSamples.reduce(0, +) / CGFloat(max(ankleRestingLumaSamples.count, 1))
+        let restingEdge = ankleRestingEdgeSamples.reduce(0, +) / CGFloat(max(ankleRestingEdgeSamples.count, 1))
+        // Per-person lift threshold: a fraction of the median observed
+        // peak deviation, so someone whose resting/lifted appearance
+        // contrast is naturally larger or smaller (lighting, sock
+        // color) gets a threshold scaled to their own samples.
+        let sortedPeaks = anklePeakDeviationSamples.sorted()
+        let medianPeak = sortedPeaks.isEmpty ? 12 : sortedPeaks[sortedPeaks.count / 2]
+        let liftThreshold = max(medianPeak * 0.4, 3)
 
         results[pad.rawValue] = PadCalibration(
             jointName: joint,
-            location: CGPoint(x: 0.5, y: restingY),
+            location: CGPoint(x: 0.5, y: 0.5),
             radius: pad.defaultRadius,
-            restingY: restingY,
-            raisedY: raisedY
+            restingLuma: restingLuma,
+            restingEdgeEnergy: restingEdge,
+            liftDeviationThreshold: liftThreshold
         )
         clearInProgressSamples()
         completedPads.append(pad)

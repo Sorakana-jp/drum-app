@@ -189,3 +189,70 @@ final class PedalTracker {
         }
     }
 }
+
+/// Image-feature-based tap detector for ANKLE joints — approach "A".
+/// Complements (and is intended to supersede, once validated)
+/// `PedalTracker` for motions like "heel down, toes up" that pivot at
+/// the forefoot and barely move the ANKLE JOINT's own coordinates (see
+/// FootROIAnalyzer.swift for why coordinate tracking misses this). This
+/// tracker instead watches how much the CAMERA IMAGE around the ankle
+/// changes from a calibrated resting appearance, since lifting the toes
+/// swings the sole of the foot into view right there — a real, large
+/// local image change regardless of whether the ankle's coordinates
+/// moved.
+final class FootLiftTracker {
+    let joint: VNHumanBodyPoseObservation.JointName
+
+    /// Calibrated resting-appearance baseline (set from averaged
+    /// calibration samples, analogous to PedalTracker.restingY).
+    var restingLuma: CGFloat = 0
+    var restingEdgeEnergy: CGFloat = 0
+    /// How different from resting (in the same units FootROIAnalyzer
+    /// produces) counts as "lifted". Calibrated per-person from how much
+    /// the user's own samples actually differed from their resting
+    /// frame — see HitDetector.applyAdaptiveThresholds.
+    var liftThreshold: CGFloat = 12
+    /// Fraction of the peak deviation that counts as "returned" before
+    /// counting a landed tap.
+    var landFraction: CGFloat = 0.5
+
+    private enum State {
+        case resting
+        case lifted(peakDeviation: CGFloat)
+    }
+
+    private var state: State = .resting
+
+    init(joint: VNHumanBodyPoseObservation.JointName) {
+        self.joint = joint
+    }
+
+    /// Combines luma and edge-energy deviation into one scalar "how
+    /// different does this look from resting" score.
+    func deviation(for features: FootROIAnalyzer.Features) -> CGFloat {
+        abs(features.meanLuma - restingLuma) + abs(features.edgeEnergy - restingEdgeEnergy) * 2
+    }
+
+    func update(features: FootROIAnalyzer.Features, position: CGPoint, time: CFTimeInterval) -> HitCandidate? {
+        let currentDeviation = deviation(for: features)
+
+        switch state {
+        case .resting:
+            if currentDeviation >= liftThreshold {
+                state = .lifted(peakDeviation: currentDeviation)
+            }
+            return nil
+
+        case .lifted(let peakDeviation):
+            if currentDeviation > peakDeviation {
+                state = .lifted(peakDeviation: currentDeviation)
+                return nil
+            }
+            if currentDeviation <= peakDeviation * (1 - landFraction) {
+                state = .resting
+                return HitCandidate(joint: joint, position: position, time: time, peakSpeed: peakDeviation, direction: CGVector(dx: 0, dy: -1))
+            }
+            return nil
+        }
+    }
+}

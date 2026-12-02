@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreVideo
 import QuartzCore
 import Vision
 
@@ -11,14 +12,26 @@ struct HitEvent {
 
 /// Owns one tracker per tracked joint — a `SwingTracker` for wrists
 /// (velocity-peak + direction, see JointTracker.swift) and a
-/// `PedalTracker` for ankles (position-based tap landing) — turns raw
-/// pose frames into `HitCandidate`s, and (during play) matches those
-/// candidates against a calibration profile's pad zones AND swing
-/// direction, honoring a short per-pad cooldown so a single swing cannot
+/// `FootLiftTracker` for ankles (image-feature-based tap detection,
+/// approach "A" — see FootROIAnalyzer.swift) — turns raw pose frames
+/// into `HitCandidate`s, and (during play) matches those candidates
+/// against a calibration profile's pad zones AND swing direction,
+/// honoring a short per-pad cooldown so a single swing cannot
 /// double-trigger.
+///
+/// Ankles use image features rather than joint coordinates because a
+/// real seated pedal tap (heel down, toes up) pivots at the forefoot —
+/// confirmed on-device that the ANKLE joint's own 2D position barely
+/// moves during this motion, so a coordinate-based tracker
+/// (the earlier PedalTracker) couldn't see it at all. Lifting the toes
+/// swings the sole of the foot into view right around the ankle, which
+/// IS a large local image change, so FootROIAnalyzer samples that
+/// region of the camera frame directly instead of relying on the
+/// joint's coordinates.
 final class HitDetector {
     private var swingTrackers: [VNHumanBodyPoseObservation.JointName: SwingTracker] = [:]
-    private var pedalTrackers: [VNHumanBodyPoseObservation.JointName: PedalTracker] = [:]
+    private var footLiftTrackers: [VNHumanBodyPoseObservation.JointName: FootLiftTracker] = [:]
+    private let footROIAnalyzer = FootROIAnalyzer()
     private var lastFireTime: [DrumPad: CFTimeInterval] = [:]
     private let cooldown: CFTimeInterval = 0.12
 
@@ -38,15 +51,17 @@ final class HitDetector {
             swingTrackers[joint] = tracker
         }
         for joint in ankleJoints {
-            pedalTrackers[joint] = PedalTracker(joint: joint)
+            footLiftTrackers[joint] = FootLiftTracker(joint: joint)
         }
     }
 
     /// Call once a CalibrationProfile is active (loaded or just
     /// recorded) so each pad's wrist/ankle tracker uses that person's
-    /// own calibrated speed and pedal range instead of the generic
-    /// defaults — adaptive calibration (C): a fast/large swing and a
-    /// small/controlled one shouldn't need identical global thresholds.
+    /// own calibrated speed and foot-lift appearance instead of the
+    /// generic defaults — adaptive calibration: a fast/large swing and
+    /// a small/controlled one shouldn't need identical global
+    /// thresholds, and everyone's resting foot appearance differs
+    /// (lighting, socks, floor).
     func applyAdaptiveThresholds(from profile: CalibrationProfile) {
         for pad in DrumPad.allCases {
             guard let calibration = profile.calibration(for: pad) else { continue }
@@ -54,15 +69,20 @@ final class HitDetector {
             if let tracker = swingTrackers[joint] {
                 tracker.strikeSpeedThreshold = calibration.speedThreshold
             }
-            if let tracker = pedalTrackers[joint] {
-                tracker.restingY = calibration.restingY
-                tracker.raisedY = calibration.raisedY
+            if let tracker = footLiftTrackers[joint] {
+                tracker.restingLuma = calibration.restingLuma
+                tracker.restingEdgeEnergy = calibration.restingEdgeEnergy
+                tracker.liftThreshold = calibration.liftDeviationThreshold
             }
         }
     }
 
+    /// `pixelBuffer` is required to analyze ankle image features (see
+    /// FootROIAnalyzer); wrist detection doesn't need it. `orientation`
+    /// MUST be the exact same value passed to PoseDetector.detectBody
+    /// for this same buffer/pose, so the ROI maps to the right pixels.
     @discardableResult
-    func ingest(pose: BodyPoseFrame, time: CFTimeInterval) -> [HitCandidate] {
+    func ingest(pose: BodyPoseFrame, pixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation, time: CFTimeInterval) -> [HitCandidate] {
         var candidates: [HitCandidate] = []
         for joint in wristJoints {
             guard let point = pose.points[joint] else { continue }
@@ -72,11 +92,19 @@ final class HitDetector {
         }
         for joint in ankleJoints {
             guard let point = pose.points[joint] else { continue }
-            if let candidate = pedalTrackers[joint]?.update(position: point.location, time: time) {
+            guard let features = footROIAnalyzer.extractFeatures(from: pixelBuffer, normalizedCenter: point.location, orientation: orientation) else { continue }
+            if let candidate = footLiftTrackers[joint]?.update(features: features, position: point.location, time: time) {
                 candidates.append(candidate)
             }
         }
         return candidates
+    }
+
+    /// Image features for an ankle this frame, for live calibration
+    /// debug UI (how far the current frame deviates from the
+    /// calibrated/default resting baseline).
+    func footFeatures(in pixelBuffer: CVPixelBuffer, at location: CGPoint, orientation: CGImagePropertyOrientation) -> FootROIAnalyzer.Features? {
+        footROIAnalyzer.extractFeatures(from: pixelBuffer, normalizedCenter: location, orientation: orientation)
     }
 
     func matchEvents(candidates: [HitCandidate], profile: CalibrationProfile) -> [HitEvent] {
@@ -97,26 +125,38 @@ final class HitDetector {
             guard let calibration = profile.calibration(for: pad) else { continue }
             guard calibration.joint.stringValue == candidate.joint.stringValue else { continue }
 
-            // Ankle (PedalTracker) candidates have no meaningful swing
-            // direction to compare — position proximity alone decides.
-            // Wrist (SwingTracker) candidates DO carry a real swing
-            // direction: require it to be within the pad's calibrated
-            // cone (A) instead of assuming every hit swings downward.
-            // This is what lets a cross-body/inward swing (e.g. a left
-            // hand hitting a snare toward the body's center) register,
-            // as long as it swings roughly the same way it did during
-            // calibration — not just "down".
+            // Ankle (FootLiftTracker) candidates: the joint match above
+            // already identifies which foot/pad this is (left ankle vs.
+            // right ankle), and the image-feature deviation IS the hit
+            // signal — there's no separate on-screen position or swing
+            // direction to compare, so skip both checks below. Wrist
+            // (SwingTracker) candidates DO carry both: position
+            // proximity to the calibrated pad location, and a real
+            // swing direction checked against the pad's calibrated cone
+            // instead of assuming every hit swings downward (this is
+            // what lets a cross-body/inward swing — e.g. a left hand
+            // hitting a snare toward the body's center — register, as
+            // long as it swings roughly the same way it did during
+            // calibration, not just "down").
             if ankleJoints.contains(candidate.joint) == false {
                 guard withinDirectionCone(candidate.direction, of: calibration) else { continue }
+                let dx = calibration.location.x - candidate.position.x
+                let dy = calibration.location.y - candidate.position.y
+                let distance = sqrt(dx * dx + dy * dy)
+                guard distance <= calibration.radius else { continue }
+                if best == nil || distance < best!.distance {
+                    best = (pad, calibration, distance)
+                }
+                continue
             }
 
-            let dx = calibration.location.x - candidate.position.x
-            let dy = calibration.location.y - candidate.position.y
-            let distance = sqrt(dx * dx + dy * dy)
-            guard distance <= calibration.radius else { continue }
-            if best == nil || distance < best!.distance {
-                best = (pad, calibration, distance)
-            }
+            // Ankle: joint already matched the pad uniquely (kick vs.
+            // hihat pedal would need per-joint disambiguation if both
+            // used the same foot, but current DrumPad.eligibleJoints
+            // maps kick/hihatPedal to BOTH ankles without distinguishing
+            // — see note in DrumPad.swift. For the current MVP scope
+            // (kick only), this is unambiguous.
+            best = (pad, calibration, 0)
         }
         guard let best else { return nil }
         return (best.pad, best.calibration)

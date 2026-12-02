@@ -38,6 +38,14 @@ struct PadCalibration: Codable {
     var restingY: CGFloat
     var raisedY: CGFloat
 
+    /// Ankle-only (approach "A" — see FootROIAnalyzer/FootLiftTracker):
+    /// this person's calibrated RESTING camera-image appearance around
+    /// the ankle, and how much their own calibration taps deviated from
+    /// it. `0` for wrist pads.
+    var restingLuma: CGFloat
+    var restingEdgeEnergy: CGFloat
+    var liftDeviationThreshold: CGFloat
+
     var location: CGPoint { CGPoint(x: x, y: y) }
     var direction: CGVector { CGVector(dx: directionX, dy: directionY) }
     var joint: VNHumanBodyPoseObservation.JointName { VNHumanBodyPoseObservation.JointName(stringValue: jointName) }
@@ -50,7 +58,10 @@ struct PadCalibration: Codable {
         directionToleranceDegrees: CGFloat = 45,
         speedThreshold: CGFloat = 0.3,
         restingY: CGFloat = 0,
-        raisedY: CGFloat = 0
+        raisedY: CGFloat = 0,
+        restingLuma: CGFloat = 0,
+        restingEdgeEnergy: CGFloat = 0,
+        liftDeviationThreshold: CGFloat = 12
     ) {
         self.jointName = jointName.stringValue
         self.x = location.x
@@ -62,6 +73,9 @@ struct PadCalibration: Codable {
         self.speedThreshold = speedThreshold
         self.restingY = restingY
         self.raisedY = raisedY
+        self.restingLuma = restingLuma
+        self.restingEdgeEnergy = restingEdgeEnergy
+        self.liftDeviationThreshold = liftDeviationThreshold
     }
 }
 
