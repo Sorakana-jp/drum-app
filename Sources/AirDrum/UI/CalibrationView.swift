@@ -23,6 +23,15 @@ struct CalibrationView: View {
         case naming
     }
 
+    /// Applies the profile's per-pad adaptive thresholds (speed
+    /// threshold for swings, resting/raised range for pedals — see
+    /// HitDetector.applyAdaptiveThresholds) to the SAME HitDetector that
+    /// will run during performance, then hands the profile off.
+    private func activateProfile(_ profile: CalibrationProfile) {
+        processor.hitDetector.applyAdaptiveThresholds(from: profile)
+        onProfileReady(profile)
+    }
+
     var body: some View {
         ZStack {
             CameraPreviewView(cameraController: processor.cameraController)
@@ -47,6 +56,7 @@ struct CalibrationView: View {
         .onReceive(processor.$latestPose) { pose in
             guard mode == .calibrating else { return }
             session.updateBodyVisibility(pose: pose)
+            session.ingestAnklePose(pose)
         }
         .onReceive(processor.$latestCandidates) { candidates in
             guard mode == .calibrating else { return }
@@ -73,7 +83,7 @@ struct CalibrationView: View {
                 ForEach(savedProfileNames, id: \.self) { name in
                     Button(name) {
                         if let profile = CalibrationStore.shared.load(name: name) {
-                            onProfileReady(profile)
+                            activateProfile(profile)
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -159,7 +169,7 @@ struct CalibrationView: View {
     private var recordingOverlay: some View {
         VStack(spacing: 16) {
             if let pad = session.currentPad, case .recording(_, let collected, let needed) = session.phase {
-                Text("次は「\(pad.displayName)」を叩いてください")
+                Text(instructionText(for: pad))
                     .font(.title2.bold())
                     .foregroundColor(.white)
                 Text("\(collected) / \(needed) 回")
@@ -191,6 +201,13 @@ struct CalibrationView: View {
         .padding(.top, 80)
     }
 
+    private func instructionText(for pad: DrumPad) -> String {
+        switch pad {
+        case .kick, .hihatPedal: return "次は「\(pad.displayName)」を踏んでください(持ち上げてから踏み込む動作を繰り返してください)"
+        default: return "次は「\(pad.displayName)」を叩いてください"
+        }
+    }
+
     private var namingOverlay: some View {
         VStack(spacing: 20) {
             Text("キャリブレーション完了！")
@@ -210,13 +227,13 @@ struct CalibrationView: View {
                 Button("保存して使う") {
                     let profile = session.buildProfile(named: newProfileName)
                     CalibrationStore.shared.save(profile)
-                    onProfileReady(profile)
+                    activateProfile(profile)
                 }
                 .buttonStyle(.borderedProminent)
 
                 Button("保存せず今回だけ使う") {
                     let profile = session.buildProfile(named: newProfileName)
-                    onProfileReady(profile)
+                    activateProfile(profile)
                 }
                 .buttonStyle(.bordered)
                 .tint(.white)

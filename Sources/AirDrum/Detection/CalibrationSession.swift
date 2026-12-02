@@ -19,6 +19,20 @@ import Vision
 /// use a lower threshold for ankles than for wrists/shoulders/hips, and
 /// require that to hold for several consecutive frames (not just one) so
 /// normal per-frame Vision jitter doesn't keep resetting the countdown.
+///
+/// Recording differs by joint kind:
+/// - WRIST pads: the user swings at the pad `samplesPerPad` times. Each
+///   swing's HitCandidate (position + direction + speed, from
+///   SwingTracker) is recorded, then averaged/analyzed into the pad's
+///   calibrated position, swing direction, direction tolerance, and
+///   per-person speed threshold (A + C — see PadCalibration).
+/// - ANKLE pads: the user taps the pedal `samplesPerPad` times. Rather
+///   than averaging a HitCandidate's position (an ankle's horizontal
+///   position barely moves — only its height does, and that's what
+///   PedalTracker's position-based detector actually needs), this
+///   tracks the ankle's resting height going in and its peak RAISED
+///   height during each tap, and calibrates PedalTracker's
+///   resting/raised range directly (B1).
 final class CalibrationSession: ObservableObject {
     enum Phase: Equatable {
         case waitingForFullBody
@@ -35,8 +49,10 @@ final class CalibrationSession: ObservableObject {
 
     /// Pads to calibrate, in guided order. Defaults to the M2 MVP scope.
     private let pads: [DrumPad]
-    /// Hits required per pad before moving on. development_plan.md §5
-    /// suggests 1-3 repetitions.
+    /// Hits/taps required per pad before moving on. Calibration quality
+    /// (direction cone, adaptive thresholds) depends on having enough
+    /// samples to see the user's natural variation, so this defaults
+    /// higher than a bare-minimum "1-3" would.
     private let samplesPerPad: Int
 
     /// Joints that must all be visible before recording starts — the
@@ -57,14 +73,22 @@ final class CalibrationSession: ObservableObject {
     private let stabilityFrameCount = 5
     private let countdownSeconds = 3
 
-    private var samples: [CGPoint] = []
+    // Wrist sample accumulation (position + direction + speed per hit).
+    private var wristSamples: [HitCandidate] = []
+    // Ankle sample accumulation: resting height observed just before each
+    // lift, and the peak height reached during that lift.
+    private var ankleRestingSamples: [CGFloat] = []
+    private var anklePeakLiftSamples: [CGFloat] = []
+    private var currentAnkleLiftStartY: CGFloat?
+    private var currentAnklePeakY: CGFloat?
+
     private var currentIndex = 0
     private var results: [String: PadCalibration] = [:]
     private var countdownTimer: Timer?
     private var consecutiveVisibleFrames = 0
     private var consecutiveMissingFrames = 0
 
-    init(pads: [DrumPad] = DrumPad.mvpPads, samplesPerPad: Int = 2) {
+    init(pads: [DrumPad] = DrumPad.mvpPads, samplesPerPad: Int = 5) {
         self.pads = pads
         self.samplesPerPad = samplesPerPad
         self.phase = .waitingForFullBody
@@ -155,22 +179,74 @@ final class CalibrationSession: ObservableObject {
         phase = .recording(pad: pads[0], collected: 0, needed: samplesPerPad)
     }
 
-    // MARK: - Recording
+    // MARK: - Recording: wrist pads (HitCandidate-driven)
 
     /// Feed newly detected HitCandidates in. Only candidates on the
     /// current pad's eligible joints are considered; others are ignored
-    /// (lets calibration run safely even while other limbs move).
+    /// (lets calibration run safely even while other limbs move). Ankle
+    /// candidates are ignored here — ankle pads are calibrated from raw
+    /// pose frames instead, via `ingestAnklePose` below.
     func ingest(candidates: [HitCandidate]) {
         guard case .recording(let pad, let collected, let needed) = phase else { return }
+        guard !ankleJoints.contains(where: pad.eligibleJoints.contains) else { return }
         guard let candidate = candidates.first(where: { pad.eligibleJoints.contains($0.joint) }) else { return }
 
-        samples.append(candidate.position)
+        wristSamples.append(candidate)
         let newCollected = collected + 1
 
         if newCollected >= needed {
-            finalizePad(pad, using: candidate.joint)
+            finalizeWristPad(pad)
         } else {
             phase = .recording(pad: pad, collected: newCollected, needed: needed)
+        }
+    }
+
+    // MARK: - Recording: ankle pads (raw pose, position-based)
+
+    /// Feed every live pose frame in while recording an ANKLE pad (kick /
+    /// hihat pedal). Tracks each lift-then-return as one "tap" sample:
+    /// the Y just before the foot lifted (resting) and the peak Y it
+    /// reached (raised). A small deadband avoids counting ordinary
+    /// stillness jitter as a lift.
+    func ingestAnklePose(_ pose: BodyPoseFrame?) {
+        guard case .recording(let pad, let collected, let needed) = phase else { return }
+        guard let joint = ankleJoints.first(where: pad.eligibleJoints.contains) else { return }
+        guard let pose, let point = pose.points[joint] else { return }
+        let y = point.location.y
+
+        guard let liftStartY = currentAnkleLiftStartY else {
+            // Not currently mid-lift: remember this as a resting
+            // reference and wait for a clear upward departure from it.
+            currentAnkleLiftStartY = y
+            return
+        }
+
+        let deadband: CGFloat = 0.01
+        if y > liftStartY + deadband {
+            // Still rising (or re-rising): track the peak.
+            currentAnklePeakY = max(currentAnklePeakY ?? y, y)
+            return
+        }
+
+        // Back down near (or below) where the lift started: count this
+        // as one completed tap if it actually rose meaningfully first.
+        if let peakY = currentAnklePeakY, peakY - liftStartY > deadband {
+            ankleRestingSamples.append(liftStartY)
+            anklePeakLiftSamples.append(peakY)
+            currentAnkleLiftStartY = y
+            currentAnklePeakY = nil
+
+            let newCollected = collected + 1
+            if newCollected >= needed {
+                finalizeAnklePad(pad, joint: joint)
+            } else {
+                phase = .recording(pad: pad, collected: newCollected, needed: needed)
+            }
+        } else {
+            // Returned to rest without a real lift; just refresh the
+            // resting reference.
+            currentAnkleLiftStartY = y
+            currentAnklePeakY = nil
         }
     }
 
@@ -178,7 +254,7 @@ final class CalibrationSession: ObservableObject {
     /// (e.g. the user can't trigger that pad reliably right now).
     func skipCurrentPad() {
         guard case .recording(let pad, _, _) = phase else { return }
-        samples.removeAll()
+        clearInProgressSamples()
         results.removeValue(forKey: pad.rawValue)
         advance(after: pad)
     }
@@ -186,7 +262,7 @@ final class CalibrationSession: ObservableObject {
     /// Redo the current pad from scratch.
     func retryCurrentPad() {
         guard case .recording(let pad, _, let needed) = phase else { return }
-        samples.removeAll()
+        clearInProgressSamples()
         results.removeValue(forKey: pad.rawValue)
         phase = .recording(pad: pad, collected: 0, needed: needed)
     }
@@ -200,14 +276,80 @@ final class CalibrationSession: ObservableObject {
         let previousPad = pads[currentIndex]
         completedPads.removeAll { $0 == previousPad }
         results.removeValue(forKey: previousPad.rawValue)
-        samples.removeAll()
+        clearInProgressSamples()
         phase = .recording(pad: previousPad, collected: 0, needed: samplesPerPad)
     }
 
-    private func finalizePad(_ pad: DrumPad, using joint: VNHumanBodyPoseObservation.JointName) {
-        let averaged = averagePosition(samples)
-        results[pad.rawValue] = PadCalibration(jointName: joint, location: averaged, radius: pad.defaultRadius)
-        samples.removeAll()
+    private func clearInProgressSamples() {
+        wristSamples.removeAll()
+        ankleRestingSamples.removeAll()
+        anklePeakLiftSamples.removeAll()
+        currentAnkleLiftStartY = nil
+        currentAnklePeakY = nil
+    }
+
+    private func finalizeWristPad(_ pad: DrumPad) {
+        let positions = wristSamples.map(\.position)
+        let averagedPosition = averagePosition(positions)
+
+        // Average direction: average the unit vectors, then re-normalize.
+        // A consistent swing direction keeps this close to unit length;
+        // an inconsistent one shrinks it, which also feeds directly into
+        // the tolerance cone below (C: adapt to how consistent the user
+        // actually was, not a fixed guess).
+        let directionSum = wristSamples.reduce(CGVector.zero) { partial, sample in
+            CGVector(dx: partial.dx + sample.direction.dx, dy: partial.dy + sample.direction.dy)
+        }
+        let n = CGFloat(max(wristSamples.count, 1))
+        let meanDirection = CGVector(dx: directionSum.dx / n, dy: directionSum.dy / n)
+        let meanLength = sqrt(meanDirection.dx * meanDirection.dx + meanDirection.dy * meanDirection.dy)
+        let normalizedDirection = meanLength > 0.0001
+            ? CGVector(dx: meanDirection.dx / meanLength, dy: meanDirection.dy / meanLength)
+            : CGVector(dx: 0, dy: -1)
+
+        // meanLength is close to 1 when every swing pointed almost the
+        // same way, and closer to 0 when direction varied a lot. Map
+        // that to a tolerance cone: very consistent -> tighter cone,
+        // more natural variation -> looser cone, clamped to a sane range
+        // so calibration noise can't make it unusably tight OR so loose
+        // it stops discriminating from other pads.
+        let consistency = min(max(meanLength, 0), 1)
+        let directionTolerance: CGFloat = 65 - consistency * 35 // ranges 30...65
+
+        // Per-person speed threshold: a fraction of this person's own
+        // median swing speed, so a naturally fast/large swinger and a
+        // naturally small/controlled one each get a threshold scaled to
+        // how they actually hit, not one global guess.
+        let speeds = wristSamples.map(\.peakSpeed).sorted()
+        let medianSpeed = speeds[speeds.count / 2]
+        let speedThreshold = max(medianSpeed * 0.4, 0.08)
+
+        let joint = wristSamples.last?.joint ?? pad.eligibleJoints.first!
+        results[pad.rawValue] = PadCalibration(
+            jointName: joint,
+            location: averagedPosition,
+            radius: pad.defaultRadius,
+            direction: normalizedDirection,
+            directionToleranceDegrees: directionTolerance,
+            speedThreshold: speedThreshold
+        )
+        clearInProgressSamples()
+        completedPads.append(pad)
+        advance(after: pad)
+    }
+
+    private func finalizeAnklePad(_ pad: DrumPad, joint: VNHumanBodyPoseObservation.JointName) {
+        let restingY = ankleRestingSamples.reduce(0, +) / CGFloat(max(ankleRestingSamples.count, 1))
+        let raisedY = anklePeakLiftSamples.reduce(0, +) / CGFloat(max(anklePeakLiftSamples.count, 1))
+
+        results[pad.rawValue] = PadCalibration(
+            jointName: joint,
+            location: CGPoint(x: 0.5, y: restingY),
+            radius: pad.defaultRadius,
+            restingY: restingY,
+            raisedY: raisedY
+        )
+        clearInProgressSamples()
         completedPads.append(pad)
         advance(after: pad)
     }
@@ -231,7 +373,7 @@ final class CalibrationSession: ObservableObject {
     /// visible, so the whole calibration can be redone from scratch.
     func restart() {
         countdownTimer?.invalidate()
-        samples.removeAll()
+        clearInProgressSamples()
         results.removeAll()
         completedPads.removeAll()
         currentIndex = 0
