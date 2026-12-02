@@ -15,13 +15,23 @@ final class DrumAudioEngine {
 
     private let voiceCount = 6
     private let sampleRate: Double = 44100
+    private lazy var voiceFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
 
     init() {
         let mixer = engine.mainMixerNode
+        // Connect every voice with the SAME explicit format we actually
+        // schedule buffers in (mono, `sampleRate`). Passing `format: nil`
+        // defers to the mixer's own format (commonly stereo, and on a
+        // real device not always `sampleRate`); scheduling a buffer whose
+        // format doesn't match a player node's connection format throws
+        // an NSException ("required condition is false") that crashes
+        // the app the first time `play(pad:)` runs — this was reliably
+        // reproducible on-device even though it can slip by silently in
+        // the simulator.
         for _ in 0..<voiceCount {
             let node = AVAudioPlayerNode()
             engine.attach(node)
-            engine.connect(node, to: mixer, format: nil)
+            engine.connect(node, to: mixer, format: voiceFormat)
             voices.append(node)
         }
         do {
@@ -46,11 +56,32 @@ final class DrumAudioEngine {
     private func loadOrSynthesizeBuffer(for pad: DrumPad) -> AVAudioPCMBuffer? {
         if let url = Bundle.main.url(forResource: pad.rawValue, withExtension: "wav", subdirectory: "Sounds"),
            let file = try? AVAudioFile(forReading: url),
-           let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)) {
-            try? file.read(into: buffer)
-            return buffer
+           let rawBuffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
+           (try? file.read(into: rawBuffer)) != nil {
+            // A real .wav sample can be any sample rate/channel count
+            // (development_plan.md §7 allows 44.1kHz or 48kHz). Convert
+            // it to `voiceFormat` so it always matches what the player
+            // nodes are connected with, regardless of the source file.
+            return convert(rawBuffer, to: voiceFormat) ?? rawBuffer
         }
         return synthesizePlaceholder(for: pad)
+    }
+
+    private func convert(_ buffer: AVAudioPCMBuffer, to targetFormat: AVAudioFormat) -> AVAudioPCMBuffer? {
+        guard buffer.format != targetFormat else { return buffer }
+        guard let converter = AVAudioConverter(from: buffer.format, to: targetFormat) else { return nil }
+
+        let ratio = targetFormat.sampleRate / buffer.format.sampleRate
+        let outputCapacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1024
+        guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outputCapacity) else { return nil }
+
+        var error: NSError?
+        converter.convert(to: output, error: &error) { _, outStatus in
+            outStatus.pointee = .haveData
+            return buffer
+        }
+        guard error == nil else { return nil }
+        return output
     }
 
     private func synthesizePlaceholder(for pad: DrumPad) -> AVAudioPCMBuffer? {
