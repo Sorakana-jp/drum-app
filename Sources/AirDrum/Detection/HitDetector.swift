@@ -53,7 +53,6 @@ final class HitDetector {
             // swing is much smaller than an exaggerated full arm swing.
             let tracker = SwingTracker(joint: joint)
             tracker.strikeSpeedThreshold = 0.3
-            tracker.reversalRatio = 0.6
             tracker.stateTimeout = 0.35
             swingTrackers[joint] = tracker
         }

@@ -59,8 +59,22 @@ final class SwingTracker {
     let joint: VNHumanBodyPoseObservation.JointName
 
     var strikeSpeedThreshold: CGFloat = 0.3
-    var reversalRatio: CGFloat = 0.6
     var stateTimeout: CFTimeInterval = 0.35
+    /// How many consecutive frames of DECLINING projected speed after
+    /// the peak confirm the hit, instead of waiting for speed to fall
+    /// all the way to some fraction of the peak (the older
+    /// `reversalRatio` design). That wait was the main source of
+    /// perceptible audio latency on snare/hihat — confirmed by the user
+    /// on-device, feeling fine on the kick (a slower, longer motion
+    /// where the same wait is a smaller fraction of the swing) but
+    /// clearly late on fast wrist swings. 2 frames at the camera's
+    /// ~30fps is ~60ms of confirmation instead of however long it took
+    /// speed to decay to `reversalRatio` of its peak — a real swing's
+    /// deceleration after impact is sharp, so 2 straight declining
+    /// frames already reliably means "that was the peak", without
+    /// waiting out the old debounce window. Keep at least 1 — a single
+    /// lower reading can be noise.
+    var confirmationFrames: Int = 2
     /// Unit vector; motion is only tracked as a potential strike while
     /// its projection onto this direction is positive. Defaults to
     /// straight down (Vision Y increases upward, so "down" is -Y) per
@@ -72,7 +86,7 @@ final class SwingTracker {
     private enum State {
         case idle
         case rising(peakProjection: CGFloat, peakPosition: CGPoint, peakVelocity: CGVector, peakTime: CFTimeInterval, startedAt: CFTimeInterval)
-        case falling(peakProjection: CGFloat, peakPosition: CGPoint, peakVelocity: CGVector, peakTime: CFTimeInterval, startedAt: CFTimeInterval)
+        case falling(peakProjection: CGFloat, peakPosition: CGPoint, peakVelocity: CGVector, peakTime: CFTimeInterval, startedAt: CFTimeInterval, declineStreak: Int)
     }
 
     private var state: State = .idle
@@ -149,11 +163,11 @@ final class SwingTracker {
             if projectedSpeed >= peakProjection {
                 state = .rising(peakProjection: projectedSpeed, peakPosition: position, peakVelocity: smoothedVelocity, peakTime: time, startedAt: startedAt)
             } else {
-                state = .falling(peakProjection: peakProjection, peakPosition: peakPosition, peakVelocity: peakVelocity, peakTime: peakTime, startedAt: startedAt)
+                state = .falling(peakProjection: peakProjection, peakPosition: peakPosition, peakVelocity: peakVelocity, peakTime: peakTime, startedAt: startedAt, declineStreak: 1)
             }
             return nil
 
-        case .falling(let peakProjection, let peakPosition, let peakVelocity, let peakTime, let startedAt):
+        case .falling(let peakProjection, let peakPosition, let peakVelocity, let peakTime, let startedAt, let declineStreak):
             if time - startedAt > stateTimeout {
                 state = .idle
                 return nil
@@ -162,11 +176,12 @@ final class SwingTracker {
                 state = .rising(peakProjection: projectedSpeed, peakPosition: position, peakVelocity: smoothedVelocity, peakTime: time, startedAt: startedAt)
                 return nil
             }
-            if projectedSpeed <= peakProjection * reversalRatio {
+            if declineStreak + 1 >= confirmationFrames {
                 state = .idle
                 let direction = normalized(peakVelocity)
                 return HitCandidate(joint: joint, position: peakPosition, time: peakTime, peakSpeed: peakProjection, direction: direction)
             }
+            state = .falling(peakProjection: peakProjection, peakPosition: peakPosition, peakVelocity: peakVelocity, peakTime: peakTime, startedAt: startedAt, declineStreak: declineStreak + 1)
             return nil
         }
     }
