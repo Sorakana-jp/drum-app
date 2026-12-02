@@ -4,7 +4,7 @@ import SwiftUI
 struct AirDrumApp: App {
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            AppRootView()
         }
     }
 }

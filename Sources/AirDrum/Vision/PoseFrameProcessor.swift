@@ -4,15 +4,21 @@ import CoreGraphics
 import CoreVideo
 import QuartzCore
 
+/// Captures camera frames, runs Vision pose detection, and (via
+/// `HitDetector`) turns joint motion into `HitCandidate`s that callers
+/// (calibration or performance views) can consume. This class owns the
+/// single `HitDetector` instance so joint velocity state is continuous
+/// across the whole capture session.
 final class PoseFrameProcessor: ObservableObject {
     @Published private(set) var latestPose: BodyPoseFrame?
     @Published private(set) var capturedFramesPerSecond: Double = 0
     @Published private(set) var processedFramesPerSecond: Double = 0
     @Published private(set) var endToEndLatencyMilliseconds: Double = 0
     @Published private(set) var cameraPosition: AVCaptureDevice.Position = .front
+    @Published private(set) var latestCandidates: [HitCandidate] = []
 
     let cameraController = CameraController()
-
+    let hitDetector = HitDetector()
     private let poseDetector = PoseDetector()
     private let detectionQueue = DispatchQueue(label: "airdrum.pose.detection", qos: .userInteractive)
 
@@ -62,12 +68,16 @@ extension PoseFrameProcessor: CameraControllerDelegate {
             let orientation: CGImagePropertyOrientation = currentPosition == .front ? .leftMirrored : .right
             let pose = self.poseDetector.detectBody(in: pixelBuffer, orientation: orientation)
             let finishedAt = CACurrentMediaTime()
+            let candidates = pose.map { self.hitDetector.ingest(pose: $0, time: finishedAt) } ?? []
             self.isDetecting = false
 
             DispatchQueue.main.async {
                 self.latestPose = pose
                 self.recordProcessedRate(at: finishedAt)
                 self.endToEndLatencyMilliseconds = (finishedAt - timestamp) * 1000
+            }
+            DispatchQueue.main.async {
+                self.latestCandidates = candidates
             }
         }
     }
