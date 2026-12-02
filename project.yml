@@ -1,6 +1,6 @@
 name: AirDrum
 options:
-  bundleIdPrefix: com.sorakana
+  bundleIdPrefix: jp.pronama
   deploymentTarget:
     iOS: "16.0"
   createIntermediateGroups: true
@@ -24,4 +24,4 @@ targets:
         buildPhase: resources
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.sorakana.airdrum
+        PRODUCT_BUNDLE_IDENTIFIER: jp.pronama.airdrums
