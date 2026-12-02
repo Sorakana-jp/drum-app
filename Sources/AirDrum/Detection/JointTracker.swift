@@ -18,37 +18,53 @@ struct HitCandidate {
 
 /// Per-joint velocity-based swing/strike detector for WRIST joints.
 ///
-/// Earlier versions of this tracker either used raw speed magnitude
-/// (which fired on the backswing's own deceleration, before the downward
-/// hit even happened) or downward-only speed (which under-detects swings
-/// that travel mostly sideways/inward, like a left hand crossing in to
-/// hit a snare near the body's center). This version tracks the full 2D
-/// velocity, detects "rise then sharp reversal" on its MAGNITUDE (so any
-/// direction of swing can trigger), and reports the swing's direction
-/// alongside the candidate. `HitDetector` then checks that direction
-/// against each pad's calibrated swing direction (see `PadCalibration`)
-/// instead of assuming "down" — this is what actually tells a real
-/// strike apart from an idle hand wobble, now that direction isn't
-/// hardcoded here.
+/// Earlier versions of this tracker tried, in turn: raw speed magnitude
+/// (fired on the backswing's own deceleration, before the downward hit
+/// even happened); downward-Y-only speed (under-detects swings that
+/// travel mostly sideways/inward, e.g. a left hand crossing in to hit a
+/// snare near the body's center); and full-2D-speed magnitude with a
+/// separate direction check in HitDetector (fixed the backswing miss,
+/// but a real small up/down wrist bounce — confirmed on-device via
+/// screen recording — turned out to fire on BOTH the up stroke and the
+/// down stroke, since magnitude alone can't tell a rise-then-reversal
+/// on the way up from one on the way down, so 2-3 real taps registered
+/// as 4-5 hits).
+///
+/// This version instead tracks the full 2D velocity but detects
+/// "rise then sharp reversal" on the PROJECTION of velocity onto
+/// `referenceDirection` (how fast the joint is moving in that one
+/// direction specifically) — not on raw magnitude. Motion opposite to
+/// `referenceDirection` projects negative and can never cross the
+/// positive `strikeSpeedThreshold`, so an upstroke/backswing is
+/// invisible to this tracker by construction, while a swing that's
+/// merely at an angle to `referenceDirection` (not exactly opposite)
+/// still projects positively and can still trigger. Defaults to
+/// straight down; HitDetector.applyAdaptiveThresholds sets it to each
+/// pad's own calibrated swing direction once calibration has run.
 final class SwingTracker {
     let joint: VNHumanBodyPoseObservation.JointName
 
     var strikeSpeedThreshold: CGFloat = 0.3
     var reversalRatio: CGFloat = 0.6
     var stateTimeout: CFTimeInterval = 0.35
+    /// Unit vector; motion is only tracked as a potential strike while
+    /// its projection onto this direction is positive. Defaults to
+    /// straight down (Vision Y increases upward, so "down" is -Y) per
+    /// development_plan.md's "it's fundamentally a downward strike"
+    /// framing — set to a calibrated per-pad direction once available.
+    var referenceDirection = CGVector(dx: 0, dy: -1)
     private let smoothingAlpha: CGFloat = 0.5
 
     private enum State {
         case idle
-        case rising(peakSpeed: CGFloat, peakPosition: CGPoint, peakVelocity: CGVector, peakTime: CFTimeInterval, startedAt: CFTimeInterval)
-        case falling(peakSpeed: CGFloat, peakPosition: CGPoint, peakVelocity: CGVector, peakTime: CFTimeInterval, startedAt: CFTimeInterval)
+        case rising(peakProjection: CGFloat, peakPosition: CGPoint, peakVelocity: CGVector, peakTime: CFTimeInterval, startedAt: CFTimeInterval)
+        case falling(peakProjection: CGFloat, peakPosition: CGPoint, peakVelocity: CGVector, peakTime: CFTimeInterval, startedAt: CFTimeInterval)
     }
 
     private var state: State = .idle
     private var lastPosition: CGPoint?
     private var lastTime: CFTimeInterval?
     private var smoothedVelocity: CGVector = .zero
-    private var smoothedSpeed: CGFloat = 0
 
     init(joint: VNHumanBodyPoseObservation.JointName) {
         self.joint = joint
@@ -75,40 +91,44 @@ final class SwingTracker {
             dx: smoothingAlpha * instantVelocity.dx + (1 - smoothingAlpha) * smoothedVelocity.dx,
             dy: smoothingAlpha * instantVelocity.dy + (1 - smoothingAlpha) * smoothedVelocity.dy
         )
-        smoothedSpeed = sqrt(smoothedVelocity.dx * smoothedVelocity.dx + smoothedVelocity.dy * smoothedVelocity.dy)
+        // Signed speed IN the reference direction only — motion against
+        // or across that direction yields <= 0 and can't start/extend a
+        // `.rising` state below, which is what keeps an upstroke/return
+        // from ever registering as its own hit.
+        let projectedSpeed = smoothedVelocity.dx * referenceDirection.dx + smoothedVelocity.dy * referenceDirection.dy
 
         switch state {
         case .idle:
-            if smoothedSpeed > strikeSpeedThreshold {
-                state = .rising(peakSpeed: smoothedSpeed, peakPosition: position, peakVelocity: smoothedVelocity, peakTime: time, startedAt: time)
+            if projectedSpeed > strikeSpeedThreshold {
+                state = .rising(peakProjection: projectedSpeed, peakPosition: position, peakVelocity: smoothedVelocity, peakTime: time, startedAt: time)
             }
             return nil
 
-        case .rising(let peakSpeed, let peakPosition, let peakVelocity, let peakTime, let startedAt):
+        case .rising(let peakProjection, let peakPosition, let peakVelocity, let peakTime, let startedAt):
             if time - startedAt > stateTimeout {
                 state = .idle
                 return nil
             }
-            if smoothedSpeed >= peakSpeed {
-                state = .rising(peakSpeed: smoothedSpeed, peakPosition: position, peakVelocity: smoothedVelocity, peakTime: time, startedAt: startedAt)
+            if projectedSpeed >= peakProjection {
+                state = .rising(peakProjection: projectedSpeed, peakPosition: position, peakVelocity: smoothedVelocity, peakTime: time, startedAt: startedAt)
             } else {
-                state = .falling(peakSpeed: peakSpeed, peakPosition: peakPosition, peakVelocity: peakVelocity, peakTime: peakTime, startedAt: startedAt)
+                state = .falling(peakProjection: peakProjection, peakPosition: peakPosition, peakVelocity: peakVelocity, peakTime: peakTime, startedAt: startedAt)
             }
             return nil
 
-        case .falling(let peakSpeed, let peakPosition, let peakVelocity, let peakTime, let startedAt):
+        case .falling(let peakProjection, let peakPosition, let peakVelocity, let peakTime, let startedAt):
             if time - startedAt > stateTimeout {
                 state = .idle
                 return nil
             }
-            if smoothedSpeed > peakSpeed {
-                state = .rising(peakSpeed: smoothedSpeed, peakPosition: position, peakVelocity: smoothedVelocity, peakTime: time, startedAt: startedAt)
+            if projectedSpeed > peakProjection {
+                state = .rising(peakProjection: projectedSpeed, peakPosition: position, peakVelocity: smoothedVelocity, peakTime: time, startedAt: startedAt)
                 return nil
             }
-            if smoothedSpeed <= peakSpeed * reversalRatio {
+            if projectedSpeed <= peakProjection * reversalRatio {
                 state = .idle
                 let direction = normalized(peakVelocity)
-                return HitCandidate(joint: joint, position: peakPosition, time: peakTime, peakSpeed: peakSpeed, direction: direction)
+                return HitCandidate(joint: joint, position: peakPosition, time: peakTime, peakSpeed: peakProjection, direction: direction)
             }
             return nil
         }

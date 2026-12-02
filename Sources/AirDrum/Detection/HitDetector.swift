@@ -68,6 +68,13 @@ final class HitDetector {
             let joint = calibration.joint
             if let tracker = swingTrackers[joint] {
                 tracker.strikeSpeedThreshold = calibration.speedThreshold
+                // Only trust a calibrated direction if it's a real unit
+                // vector (zero means no wrist samples were ever
+                // recorded for this pad, e.g. an ankle-only profile) —
+                // otherwise keep SwingTracker's straight-down default.
+                if calibration.direction != .zero {
+                    tracker.referenceDirection = calibration.direction
+                }
             }
             if let tracker = footLiftTrackers[joint] {
                 tracker.restingLuma = calibration.restingLuma
