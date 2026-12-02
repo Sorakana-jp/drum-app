@@ -20,20 +20,25 @@
 CI (GitHub Actions, macosランナー) 側で `xcodegen generate` を実行して `project.yml` からプロジェクトを生成し、その後ビルドする。
 
 ```powershell
-# 署名セットアップ(初回のみ、development.cer / ios-signing.key / xxx.mobileprovision を使用)
-builder signing setup --profile development `
-  --cert "<path>\development.cer" `
-  --key "<path>\ios-signing.key" `
-  --provisioning-profile "<path>\xxx.mobileprovision"
+# git
+git add .
+git commit -m "detail"
+git push
 
 # 署名なしビルド(動作確認用)
 builder ios build --unsigned
+
+# 署名登録（初回のみ）
+builder signing setup --certificate ./development.cer --key ./ios-signing.key --profile ./app.mobileprovision
 
 # developmentプロファイルで署名ビルド
 builder ios build --profile development
 
 # MobAI経由でシミュレータ/実機に配信して確認
 builder ios share
+
+# MobAI経由で実機にインストール
+builder mobai install ./app.ipa -v
 ```
 
 ## マイルストーン表
