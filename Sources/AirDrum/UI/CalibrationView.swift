@@ -175,6 +175,10 @@ struct CalibrationView: View {
                 Text("\(collected) / \(needed) 回")
                     .foregroundColor(.white.opacity(0.85))
 
+                if isAnklePad(pad) {
+                    ankleDebugView
+                }
+
                 HStack(spacing: 16) {
                     if session.canGoToPreviousPad {
                         Button("前のパートに戻る") { session.goToPreviousPad() }
@@ -199,6 +203,43 @@ struct CalibrationView: View {
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .padding(.top, 80)
+    }
+
+    private func isAnklePad(_ pad: DrumPad) -> Bool {
+        pad.eligibleJoints.contains(.leftAnkle) || pad.eligibleJoints.contains(.rightAnkle)
+    }
+
+    /// Live numeric/visual readout of the ankle tracking state, so it's
+    /// obvious whether the camera is seeing foot movement at all versus
+    /// the threshold just being off. `liftAmount` is in normalized
+    /// Vision units (screen-height fractions); `liftDeadband` in
+    /// CalibrationSession is 0.035, shown here as the "lifted" line.
+    private var ankleDebugView: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let info = session.ankleDebugInfo {
+                Text(info.isLifted ? "検出中: 足を上げています" : "待機中: 足は下がっています")
+                    .font(.caption.bold())
+                    .foregroundColor(info.isLifted ? .yellow : .white.opacity(0.7))
+                GeometryReader { geo in
+                    ZStack(alignment: .bottom) {
+                        Color.white.opacity(0.15)
+                        Capsule()
+                            .fill(info.isLifted ? Color.yellow : Color.green)
+                            .frame(height: max(4, min(geo.size.height, geo.size.height * (0.5 + info.liftAmount * 6))))
+                    }
+                }
+                .frame(width: 40, height: 80)
+                .cornerRadius(6)
+                Text(String(format: "liftAmount: %.3f", info.liftAmount))
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.6))
+            } else {
+                Text("足が検出されていません")
+                    .font(.caption)
+                    .foregroundColor(.yellow)
+            }
+        }
+        .padding(.vertical, 4)
     }
 
     private func instructionText(for pad: DrumPad) -> String {

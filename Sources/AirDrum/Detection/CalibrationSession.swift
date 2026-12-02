@@ -3,6 +3,13 @@ import Foundation
 import QuartzCore
 import Vision
 
+struct AnkleDebugInfo {
+    let currentY: CGFloat
+    let restingReferenceY: CGFloat
+    let liftAmount: CGFloat // currentY - restingReferenceY, can be negative
+    let isLifted: Bool
+}
+
 /// Drives the full calibration flow:
 /// 1. `waitingForFullBody` — wait until the user's whole body (the joints
 ///    calibration actually needs) is visible in frame.
@@ -46,6 +53,12 @@ final class CalibrationSession: ObservableObject {
     /// Joints currently failing the visibility check, for on-screen
     /// feedback (e.g. "手首が見えていません") while waiting.
     @Published private(set) var missingJoints: [VNHumanBodyPoseObservation.JointName] = []
+    /// Live debug readout while recording an ANKLE pad: the ankle's raw
+    /// Y right now, the resting reference it's being compared against,
+    /// and whether it currently counts as "lifted" — lets the
+    /// calibration screen show whether foot movement is being seen at
+    /// all, instead of guessing blind when nothing triggers.
+    @Published private(set) var ankleDebugInfo: AnkleDebugInfo?
 
     /// Pads to calibrate, in guided order. Defaults to the M2 MVP scope.
     private let pads: [DrumPad]
@@ -75,12 +88,38 @@ final class CalibrationSession: ObservableObject {
 
     // Wrist sample accumulation (position + direction + speed per hit).
     private var wristSamples: [HitCandidate] = []
+
     // Ankle sample accumulation: resting height observed just before each
     // lift, and the peak height reached during that lift.
+    //
+    // The resting reference is an EMA (slow-moving average) of the
+    // ankle's Y position, NOT "whatever Y we last saw" — tracking the
+    // raw last value meant ordinary Vision jitter (a point blipping
+    // down by a hundredth or two between frames, which is completely
+    // normal) constantly stomped the reference right as a real lift was
+    // starting, so a genuine foot-raise rarely accumulated enough rise
+    // above "resting" to ever register. The EMA only drifts slowly, so
+    // it stays put during a real (faster) lift and only re-settles once
+    // the foot has actually been back down for a bit.
+    private var restingReferenceY: CGFloat?
+    private let restingEMAAlpha: CGFloat = 0.06
+    private var currentAnklePeakY: CGFloat?
+    private var isCurrentlyLifted = false
     private var ankleRestingSamples: [CGFloat] = []
     private var anklePeakLiftSamples: [CGFloat] = []
-    private var currentAnkleLiftStartY: CGFloat?
-    private var currentAnklePeakY: CGFloat?
+
+    /// How far above the resting reference (in normalized Vision
+    /// coordinates) counts as a genuine lift, not jitter. Seated pedal
+    /// taps are small, but on-device testing showed single-frame jitter
+    /// alone frequently exceeded a 0.01 band — this is intentionally
+    /// much larger.
+    private let liftDeadband: CGFloat = 0.035
+    /// How far back down from the peak (as a fraction of that tap's own
+    /// peak-above-rest) counts as "landed". Doesn't require returning
+    /// all the way to restingReferenceY, since a fast real tap often
+    /// doesn't settle back to the exact previous resting height before
+    /// the next one starts.
+    private let landFraction: CGFloat = 0.5
 
     private var currentIndex = 0
     private var results: [String: PadCalibration] = [:]
@@ -205,49 +244,74 @@ final class CalibrationSession: ObservableObject {
 
     /// Feed every live pose frame in while recording an ANKLE pad (kick /
     /// hihat pedal). Tracks each lift-then-return as one "tap" sample:
-    /// the Y just before the foot lifted (resting) and the peak Y it
-    /// reached (raised). A small deadband avoids counting ordinary
-    /// stillness jitter as a lift.
+    /// the (EMA-smoothed) resting Y just before the foot lifted, and the
+    /// peak Y it reached during that lift.
     func ingestAnklePose(_ pose: BodyPoseFrame?) {
-        guard case .recording(let pad, let collected, let needed) = phase else { return }
-        guard let joint = ankleJoints.first(where: pad.eligibleJoints.contains) else { return }
-        guard let pose, let point = pose.points[joint] else { return }
+        guard case .recording(let pad, let collected, let needed) = phase else {
+            ankleDebugInfo = nil
+            return
+        }
+        guard let joint = ankleJoints.first(where: pad.eligibleJoints.contains) else {
+            ankleDebugInfo = nil
+            return
+        }
+        guard let pose, let point = pose.points[joint] else {
+            // Joint not visible this frame; don't update the resting
+            // reference from missing data, but keep showing the last
+            // known debug state rather than blanking it out on a single
+            // dropped frame.
+            return
+        }
         let y = point.location.y
 
-        guard let liftStartY = currentAnkleLiftStartY else {
-            // Not currently mid-lift: remember this as a resting
-            // reference and wait for a clear upward departure from it.
-            currentAnkleLiftStartY = y
+        guard let reference = restingReferenceY else {
+            restingReferenceY = y
+            ankleDebugInfo = AnkleDebugInfo(currentY: y, restingReferenceY: y, liftAmount: 0, isLifted: false)
             return
         }
 
-        let deadband: CGFloat = 0.01
-        if y > liftStartY + deadband {
-            // Still rising (or re-rising): track the peak.
-            currentAnklePeakY = max(currentAnklePeakY ?? y, y)
-            return
-        }
+        let liftAmount = y - reference
 
-        // Back down near (or below) where the lift started: count this
-        // as one completed tap if it actually rose meaningfully first.
-        if let peakY = currentAnklePeakY, peakY - liftStartY > deadband {
-            ankleRestingSamples.append(liftStartY)
-            anklePeakLiftSamples.append(peakY)
-            currentAnkleLiftStartY = y
-            currentAnklePeakY = nil
-
-            let newCollected = collected + 1
-            if newCollected >= needed {
-                finalizeAnklePad(pad, joint: joint)
+        if !isCurrentlyLifted {
+            if liftAmount >= liftDeadband {
+                // Genuine lift started.
+                isCurrentlyLifted = true
+                currentAnklePeakY = y
             } else {
-                phase = .recording(pad: pad, collected: newCollected, needed: needed)
+                // Still resting (within jitter band): let the reference
+                // slowly track the foot's actual resting height.
+                restingReferenceY = restingEMAAlpha * y + (1 - restingEMAAlpha) * reference
             }
         } else {
-            // Returned to rest without a real lift; just refresh the
-            // resting reference.
-            currentAnkleLiftStartY = y
-            currentAnklePeakY = nil
+            let peakY = max(currentAnklePeakY ?? y, y)
+            currentAnklePeakY = peakY
+            let peakLift = peakY - reference
+
+            // Landed once we've fallen back far enough from this tap's
+            // own peak (relative drop), not necessarily all the way to
+            // the old resting reference.
+            if y <= reference + peakLift * (1 - landFraction) {
+                ankleRestingSamples.append(reference)
+                anklePeakLiftSamples.append(peakY)
+                isCurrentlyLifted = false
+                currentAnklePeakY = nil
+                restingReferenceY = restingEMAAlpha * y + (1 - restingEMAAlpha) * reference
+
+                let newCollected = collected + 1
+                if newCollected >= needed {
+                    finalizeAnklePad(pad, joint: joint)
+                } else {
+                    phase = .recording(pad: pad, collected: newCollected, needed: needed)
+                }
+            }
         }
+
+        ankleDebugInfo = AnkleDebugInfo(
+            currentY: y,
+            restingReferenceY: restingReferenceY ?? reference,
+            liftAmount: liftAmount,
+            isLifted: isCurrentlyLifted
+        )
     }
 
     /// Skip the current pad without recording a calibration for it
@@ -284,8 +348,10 @@ final class CalibrationSession: ObservableObject {
         wristSamples.removeAll()
         ankleRestingSamples.removeAll()
         anklePeakLiftSamples.removeAll()
-        currentAnkleLiftStartY = nil
+        restingReferenceY = nil
         currentAnklePeakY = nil
+        isCurrentlyLifted = false
+        ankleDebugInfo = nil
     }
 
     private func finalizeWristPad(_ pad: DrumPad) {
