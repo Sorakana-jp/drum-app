@@ -12,6 +12,13 @@ import Vision
 ///    previous pad.
 /// 4. `finished` — all pads done (or skipped); caller names/saves the
 ///    resulting profile, or calls `restart()` to redo everything.
+///
+/// Calibration is done SEATED (development_plan.md §1/§4): the thighs and
+/// knees sit between the camera and the pedal feet, so ankle confidence is
+/// typically lower and noisier than when standing. Visibility checks below
+/// use a lower threshold for ankles than for wrists/shoulders/hips, and
+/// require that to hold for several consecutive frames (not just one) so
+/// normal per-frame Vision jitter doesn't keep resetting the countdown.
 final class CalibrationSession: ObservableObject {
     enum Phase: Equatable {
         case waitingForFullBody
@@ -22,25 +29,40 @@ final class CalibrationSession: ObservableObject {
 
     @Published private(set) var phase: Phase
     @Published private(set) var completedPads: [DrumPad] = []
+    /// Joints currently failing the visibility check, for on-screen
+    /// feedback (e.g. "手首が見えていません") while waiting.
+    @Published private(set) var missingJoints: [VNHumanBodyPoseObservation.JointName] = []
 
     /// Pads to calibrate, in guided order. Defaults to the M2 MVP scope.
     private let pads: [DrumPad]
     /// Hits required per pad before moving on. development_plan.md §5
     /// suggests 1-3 repetitions.
     private let samplesPerPad: Int
+
     /// Joints that must all be visible before recording starts — the
     /// ones calibration can actually use, per DrumPad.eligibleJoints.
+    /// Ankles get their own (lower) threshold below.
     private let requiredJoints: [VNHumanBodyPoseObservation.JointName] = [
         .leftWrist, .rightWrist, .leftAnkle, .rightAnkle,
         .leftShoulder, .rightShoulder, .leftHip, .rightHip
     ]
-    private let fullBodyConfidence: Float = 0.5
+    private let ankleJoints: Set<VNHumanBodyPoseObservation.JointName> = [.leftAnkle, .rightAnkle]
+    /// Seated ankles are frequently partially occluded by the thighs/pedal
+    /// foot even when "fully in frame", so they need a lower bar than the
+    /// upper body. PoseDetector itself already discards points below 0.2.
+    private let ankleConfidence: Float = 0.25
+    private let otherJointConfidence: Float = 0.35
+    /// How many consecutive good/bad frames before flipping state — absorbs
+    /// normal single-frame Vision jitter instead of resetting on it.
+    private let stabilityFrameCount = 5
     private let countdownSeconds = 3
 
     private var samples: [CGPoint] = []
     private var currentIndex = 0
     private var results: [String: PadCalibration] = [:]
     private var countdownTimer: Timer?
+    private var consecutiveVisibleFrames = 0
+    private var consecutiveMissingFrames = 0
 
     init(pads: [DrumPad] = DrumPad.mvpPads, samplesPerPad: Int = 2) {
         self.pads = pads
@@ -65,19 +87,30 @@ final class CalibrationSession: ObservableObject {
     // MARK: - Pre-recording: full body check + countdown
 
     /// Feed each live pose frame in while `phase == .waitingForFullBody`
-    /// or `.countdown`. Starts the countdown once the body is fully
-    /// visible, and cancels back to waiting if the body is lost again
-    /// mid-countdown (avoids starting calibration on a partial view).
+    /// or `.countdown`. Starts the countdown once the body has been fully
+    /// visible for `stabilityFrameCount` frames in a row, and only cancels
+    /// back to waiting once it's been missing for that many frames in a
+    /// row too — a single dropped/low-confidence frame doesn't reset it.
     func updateBodyVisibility(pose: BodyPoseFrame?) {
-        let isFullyVisible = isBodyFullyVisible(pose)
+        let missing = missingJointNames(pose)
+        let isFullyVisible = missing.isEmpty
+
+        if isFullyVisible {
+            consecutiveVisibleFrames += 1
+            consecutiveMissingFrames = 0
+        } else {
+            consecutiveMissingFrames += 1
+            consecutiveVisibleFrames = 0
+        }
+        missingJoints = missing
 
         switch phase {
         case .waitingForFullBody:
-            if isFullyVisible {
+            if consecutiveVisibleFrames >= stabilityFrameCount {
                 startCountdown()
             }
         case .countdown:
-            if !isFullyVisible {
+            if consecutiveMissingFrames >= stabilityFrameCount {
                 countdownTimer?.invalidate()
                 phase = .waitingForFullBody
             }
@@ -86,11 +119,12 @@ final class CalibrationSession: ObservableObject {
         }
     }
 
-    private func isBodyFullyVisible(_ pose: BodyPoseFrame?) -> Bool {
-        guard let pose else { return false }
-        return requiredJoints.allSatisfy { joint in
-            guard let point = pose.points[joint] else { return false }
-            return point.confidence >= fullBodyConfidence
+    private func missingJointNames(_ pose: BodyPoseFrame?) -> [VNHumanBodyPoseObservation.JointName] {
+        guard let pose else { return requiredJoints }
+        return requiredJoints.filter { joint in
+            let threshold = ankleJoints.contains(joint) ? ankleConfidence : otherJointConfidence
+            guard let point = pose.points[joint] else { return true }
+            return point.confidence < threshold
         }
     }
 
@@ -201,6 +235,8 @@ final class CalibrationSession: ObservableObject {
         results.removeAll()
         completedPads.removeAll()
         currentIndex = 0
+        consecutiveVisibleFrames = 0
+        consecutiveMissingFrames = 0
         phase = .waitingForFullBody
     }
 

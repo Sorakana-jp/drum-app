@@ -1,4 +1,5 @@
 import SwiftUI
+import Vision
 
 /// Entry screen for calibration, per development_plan.md §5:
 /// 1. Choose "use a saved profile" or "calibrate now".
@@ -109,12 +110,38 @@ struct CalibrationView: View {
             Text("全身を映してください")
                 .font(.title.bold())
                 .foregroundColor(.white)
-            Text("手首・足首・肩・腰が画面に入るように座ってください")
+            Text("椅子に座り、画面に手首・足首・肩・腰が入るようにiPhoneを正面に設置してください\n(目安: 距離1.2〜1.8m、やや高め・見下ろし気味の角度)")
                 .foregroundColor(.white.opacity(0.85))
                 .multilineTextAlignment(.center)
+
+            if !session.missingJoints.isEmpty {
+                Text("見えていません: \(missingJointsDescription)")
+                    .font(.footnote)
+                    .foregroundColor(.yellow)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 4)
+            }
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var missingJointsDescription: String {
+        session.missingJoints.map(jointDisplayName).joined(separator: "・")
+    }
+
+    private func jointDisplayName(_ joint: VNHumanBodyPoseObservation.JointName) -> String {
+        switch joint {
+        case .leftWrist: return "左手首"
+        case .rightWrist: return "右手首"
+        case .leftAnkle: return "左足首"
+        case .rightAnkle: return "右足首"
+        case .leftShoulder: return "左肩"
+        case .rightShoulder: return "右肩"
+        case .leftHip: return "左腰"
+        case .rightHip: return "右腰"
+        default: return joint.stringValue
+        }
     }
 
     private func countdownOverlay(secondsLeft: Int) -> some View {
