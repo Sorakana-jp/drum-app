@@ -27,18 +27,25 @@ final class HitDetector {
             let tracker = JointTracker(joint: joint)
             switch joint {
             case .rightAnkle, .leftAnkle:
-                // Seated pedal motion (kick / hihat pedal) has a short,
-                // visually-compressed range of travel compared to a full
-                // standing kick, so feet get a lower strike threshold and
-                // a shorter timeout to feel responsive to a small tap.
-                tracker.strikeSpeedThreshold = 0.35
-                tracker.reversalRatio = 0.55
+                // Seated pedal motion (kick / hihat pedal) pivots mostly
+                // at the toe, so the ANKLE joint itself travels less than
+                // a standing kick would move it — it needs a notably
+                // lower threshold than the wrist to register the same
+                // "tap" at all. reversalRatio is relaxed too: a small
+                // motion decelerates less sharply in absolute terms, so
+                // demanding a big relative drop from the peak would miss it.
+                tracker.strikeSpeedThreshold = 0.18
+                tracker.reversalRatio = 0.65
                 tracker.stateTimeout = 0.3
             case .rightWrist, .leftWrist:
                 // A real drummer's swing when seated close to the pads is
-                // much smaller than an exaggerated full arm swing.
-                tracker.strikeSpeedThreshold = 0.45
-                tracker.reversalRatio = 0.55
+                // much smaller than an exaggerated full arm swing. Also
+                // slightly lower than before now that only the downward
+                // (-Y) velocity component counts (an angled swing's
+                // downward component is smaller than its total speed
+                // used to be).
+                tracker.strikeSpeedThreshold = 0.3
+                tracker.reversalRatio = 0.6
                 tracker.stateTimeout = 0.35
             default:
                 break

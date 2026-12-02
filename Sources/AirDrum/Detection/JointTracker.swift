@@ -3,7 +3,7 @@ import QuartzCore
 import Vision
 
 /// A confirmed "hit" instant for a single tracked joint: the moment its
-/// speed peaked and then sharply decelerated (the "impact").
+/// DOWNWARD speed peaked and then sharply decelerated (the "impact").
 struct HitCandidate {
     let joint: VNHumanBodyPoseObservation.JointName
     let position: CGPoint
@@ -13,13 +13,23 @@ struct HitCandidate {
 
 /// Per-joint velocity-based hit detector.
 ///
-/// Pipeline: track smoothed speed → wait for a rise above
-/// `strikeSpeedThreshold` → track the peak while still rising → once speed
-/// drops to `reversalRatio` of the peak, treat the peak instant as the hit
-/// ("swing, then sudden stop" = an impact, as opposed to just drifting
-/// through a point). Thresholds are normalized Vision-coordinate units per
-/// second; they are a starting point and need tuning against real device
-/// data (see README).
+/// Vision's normalized coordinate space has its origin at the BOTTOM-left,
+/// with Y increasing upward. So raising a wrist/foot (the backswing /
+/// "pick the stick up" motion) moves it toward +Y, and striking down
+/// toward a pad moves it toward -Y. Only tracking speed magnitude (as an
+/// earlier version of this file did) can't tell those apart, so the
+/// backswing itself was frequently misfired as a hit before the swing
+/// even came down. This tracker only looks at the DOWNWARD (-Y) velocity
+/// component, which is exactly the motion a real drum/pedal strike makes:
+/// an upswing contributes nothing, and only a downward swing that then
+/// suddenly decelerates (hits the pad / floor) counts as a hit.
+///
+/// Pipeline: compute downward speed (`max(0, -dy/dt)`), smooth it → wait
+/// for a rise above `strikeSpeedThreshold` → track the peak while still
+/// rising → once it drops to `reversalRatio` of the peak, treat the peak
+/// instant as the hit. Thresholds are normalized Vision-coordinate units
+/// per second; they are a starting point and need tuning against real
+/// device data (see README).
 final class JointTracker {
     let joint: VNHumanBodyPoseObservation.JointName
 
@@ -37,7 +47,7 @@ final class JointTracker {
     private var state: State = .idle
     private var lastPosition: CGPoint?
     private var lastTime: CFTimeInterval?
-    private var smoothedSpeed: CGFloat = 0
+    private var smoothedDownwardSpeed: CGFloat = 0
 
     init(joint: VNHumanBodyPoseObservation.JointName) {
         self.joint = joint
@@ -56,15 +66,18 @@ final class JointTracker {
         let dt = time - previousTime
         guard dt > 0.001 else { return nil }
 
-        let dx = position.x - previousPosition.x
+        // Vision's Y axis increases upward, so a downward swing has
+        // negative dy; flip the sign and clamp so only downward motion
+        // contributes. Upward motion (the backswing) yields 0 here, so
+        // it can never start/extend a `.rising` state below.
         let dy = position.y - previousPosition.y
-        let instantSpeed = sqrt(dx * dx + dy * dy) / CGFloat(dt)
-        smoothedSpeed = smoothingAlpha * instantSpeed + (1 - smoothingAlpha) * smoothedSpeed
+        let instantDownwardSpeed = max(0, -dy / CGFloat(dt))
+        smoothedDownwardSpeed = smoothingAlpha * instantDownwardSpeed + (1 - smoothingAlpha) * smoothedDownwardSpeed
 
         switch state {
         case .idle:
-            if smoothedSpeed > strikeSpeedThreshold {
-                state = .rising(peakSpeed: smoothedSpeed, peakPosition: position, peakTime: time, startedAt: time)
+            if smoothedDownwardSpeed > strikeSpeedThreshold {
+                state = .rising(peakSpeed: smoothedDownwardSpeed, peakPosition: position, peakTime: time, startedAt: time)
             }
             return nil
 
@@ -73,8 +86,8 @@ final class JointTracker {
                 state = .idle
                 return nil
             }
-            if smoothedSpeed >= peakSpeed {
-                state = .rising(peakSpeed: smoothedSpeed, peakPosition: position, peakTime: time, startedAt: startedAt)
+            if smoothedDownwardSpeed >= peakSpeed {
+                state = .rising(peakSpeed: smoothedDownwardSpeed, peakPosition: position, peakTime: time, startedAt: startedAt)
             } else {
                 state = .falling(peakSpeed: peakSpeed, peakPosition: peakPosition, peakTime: peakTime, startedAt: startedAt)
             }
@@ -85,11 +98,11 @@ final class JointTracker {
                 state = .idle
                 return nil
             }
-            if smoothedSpeed > peakSpeed {
-                state = .rising(peakSpeed: smoothedSpeed, peakPosition: position, peakTime: time, startedAt: startedAt)
+            if smoothedDownwardSpeed > peakSpeed {
+                state = .rising(peakSpeed: smoothedDownwardSpeed, peakPosition: position, peakTime: time, startedAt: startedAt)
                 return nil
             }
-            if smoothedSpeed <= peakSpeed * reversalRatio {
+            if smoothedDownwardSpeed <= peakSpeed * reversalRatio {
                 state = .idle
                 return HitCandidate(joint: joint, position: peakPosition, time: peakTime, peakSpeed: peakSpeed)
             }
