@@ -38,6 +38,13 @@ final class HitDetector {
     private let wristJoints: [VNHumanBodyPoseObservation.JointName] = [.rightWrist, .leftWrist]
     private let ankleJoints: [VNHumanBodyPoseObservation.JointName] = [.rightAnkle, .leftAnkle]
 
+    /// Which elbow each wrist's swing is tracked relative to — see
+    /// SwingTracker.update(wrist:elbow:time:). The elbow stays much
+    /// closer to the torso than the wrist does for a forearm-only
+    /// swing, which is exactly the motion that needed this.
+    private let elbowForWrist: [VNHumanBodyPoseObservation.JointName: VNHumanBodyPoseObservation.JointName] =
+        [.rightWrist: .rightElbow, .leftWrist: .leftElbow]
+
     init() {
         for joint in wristJoints {
             // Defaults here only matter during CALIBRATION itself, before
@@ -92,8 +99,14 @@ final class HitDetector {
     func ingest(pose: BodyPoseFrame, pixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation, time: CFTimeInterval) -> [HitCandidate] {
         var candidates: [HitCandidate] = []
         for joint in wristJoints {
-            guard let point = pose.points[joint] else { continue }
-            if let candidate = swingTrackers[joint]?.update(position: point.location, time: time) {
+            guard let wristPoint = pose.points[joint] else { continue }
+            // Require the elbow too (see SwingTracker's doc comment on
+            // why absolute wrist position alone misses a forearm-only
+            // swing) — skip this frame for this joint if it's missing,
+            // rather than silently falling back to absolute coordinates
+            // mid-swing and corrupting the velocity calculation.
+            guard let elbowJoint = elbowForWrist[joint], let elbowPoint = pose.points[elbowJoint] else { continue }
+            if let candidate = swingTrackers[joint]?.update(wrist: wristPoint.location, elbow: elbowPoint.location, time: time) {
                 candidates.append(candidate)
             }
         }

@@ -72,9 +72,12 @@ final class CalibrationSession: ObservableObject {
 
     /// Joints that must all be visible before recording starts — the
     /// ones calibration can actually use, per DrumPad.eligibleJoints.
-    /// Ankles get their own (lower) threshold below.
+    /// Ankles get their own (lower) threshold below. Elbows are
+    /// required alongside wrists because SwingTracker now tracks the
+    /// wrist's position RELATIVE TO the elbow (see JointTracker.swift)
+    /// — without the elbow visible, wrist swings can't be detected at all.
     private let requiredJoints: [VNHumanBodyPoseObservation.JointName] = [
-        .leftWrist, .rightWrist, .leftAnkle, .rightAnkle,
+        .leftWrist, .rightWrist, .leftElbow, .rightElbow, .leftAnkle, .rightAnkle,
         .leftShoulder, .rightShoulder, .leftHip, .rightHip
     ]
     private let ankleJoints: Set<VNHumanBodyPoseObservation.JointName> = [.leftAnkle, .rightAnkle]

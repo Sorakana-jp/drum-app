@@ -124,7 +124,7 @@ struct CalibrationView: View {
             Text("全身を映してください")
                 .font(.title.bold())
                 .foregroundColor(.white)
-            Text("椅子に座り、画面に手首・足首・肩・腰が入るようにiPhoneを正面に設置してください\n(目安: 距離1.2〜1.8m、やや高め・見下ろし気味の角度)")
+            Text("椅子に座り、画面に手首・肘・足首・肩・腰が入るようにiPhoneを正面に設置してください\n(目安: 距離1.2〜1.8m、やや高め・見下ろし気味の角度)")
                 .foregroundColor(.white.opacity(0.85))
                 .multilineTextAlignment(.center)
 
@@ -148,6 +148,8 @@ struct CalibrationView: View {
         switch joint {
         case .leftWrist: return "左手首"
         case .rightWrist: return "右手首"
+        case .leftElbow: return "左肘"
+        case .rightElbow: return "右肘"
         case .leftAnkle: return "左足首"
         case .rightAnkle: return "右足首"
         case .leftShoulder: return "左肩"

@@ -23,12 +23,26 @@ struct HitCandidate {
 /// even happened); downward-Y-only speed (under-detects swings that
 /// travel mostly sideways/inward, e.g. a left hand crossing in to hit a
 /// snare near the body's center); and full-2D-speed magnitude with a
-/// separate direction check in HitDetector (fixed the backswing miss,
+/// separate direction check in HitDetector (fixed the backswing miss
 /// but a real small up/down wrist bounce — confirmed on-device via
 /// screen recording — turned out to fire on BOTH the up stroke and the
 /// down stroke, since magnitude alone can't tell a rise-then-reversal
 /// on the way up from one on the way down, so 2-3 real taps registered
 /// as 4-5 hits).
+///
+/// A projection-onto-reference-direction fix (tracking straight down)
+/// solved that for a motion with real screen-space displacement, but a
+/// snare struck by swinging the FOREARM straight out from the body
+/// (elbow planted near the torso, barely moving; only the forearm
+/// swings) moves the wrist only a small amount in absolute screen
+/// coordinates — confirmed on-device via screen recording — which
+/// wasn't reliably crossing `strikeSpeedThreshold` at all. See
+/// `update(wrist:elbow:time:)` below: when an elbow position is
+/// available, this tracks the wrist's motion RELATIVE TO THE ELBOW
+/// (the forearm vector) instead of its raw screen position, so a small
+/// on-screen wrist displacement from a real forearm swing still reads
+/// as a full-scale motion once the (near-stationary) elbow is
+/// subtracted out.
 ///
 /// This version instead tracks the full 2D velocity but detects
 /// "rise then sharp reversal" on the PROJECTION of velocity onto
@@ -70,6 +84,29 @@ final class SwingTracker {
         self.joint = joint
     }
 
+    /// Preferred entry point: tracks the wrist's position RELATIVE TO
+    /// `elbow` (the forearm vector, elbow subtracted out) rather than
+    /// its raw screen position. Falls back to `update(position:time:)`
+    /// behavior when `elbow` is nil (joint not visible this frame) by
+    /// using the wrist's last-seen relative-to-elbow position as-is —
+    /// callers should simply skip frames where the elbow isn't visible
+    /// rather than falling back to absolute coordinates, since mixing
+    /// the two spaces mid-swing would corrupt the velocity calculation.
+    func update(wrist: CGPoint, elbow: CGPoint, time: CFTimeInterval) -> HitCandidate? {
+        let relative = CGPoint(x: wrist.x - elbow.x, y: wrist.y - elbow.y)
+        guard let candidate = update(position: relative, time: time) else { return nil }
+        // Report the hit at the wrist's actual screen position (for
+        // on-screen position matching against calibrated pad zones in
+        // HitDetector) even though the forearm-relative position drove
+        // detection.
+        return HitCandidate(joint: candidate.joint, position: wrist, time: candidate.time, peakSpeed: candidate.peakSpeed, direction: candidate.direction)
+    }
+
+    /// Lower-level entry point operating directly on whatever 2D point
+    /// is passed in (absolute screen position, or elbow-relative — see
+    /// `update(wrist:elbow:time:)` above, which is what calibration and
+    /// performance actually call). Kept internal-ish but not private so
+    /// it can still be unit-tested/reasoned about on its own.
     func update(position: CGPoint, time: CFTimeInterval) -> HitCandidate? {
         defer {
             lastPosition = position
