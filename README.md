@@ -1,11 +1,10 @@
-# AirDrum (エアードラム演奏アプリ)
+# AirDrum
 
 カメラのみで全身動作を認識し、実際のドラムセットなしで演奏できるiOSネイティブアプリ。
-詳細な要件・検討内容は開発計画書を参照: `../../outputs/air_drum_development_plan.md`
 
 ## 対応OS・技術スタック
 
-- 対象: iPhone 14 (無印) 1台完結、iOS 16以上
+- 対象: iPhone 14以上、iOS 16以上
 - 言語: Swift / SwiftUI
 - 姿勢推定: Vision (`VNDetectHumanBodyPoseRequest`)
 - カメラ: AVFoundation (`AVCaptureSession`, 既定はインカメラ)
@@ -14,10 +13,7 @@
 - ビルド: [ios-builder](https://github.com/MobAI-App/ios-builder) (`builder` CLI, GitHub Actions経由)
 - 実機/シミュレータ確認: MobAI
 
-## ビルド方法
-
-このリポジトリには `.xcodeproj` をコミットしていない(Windows上に開発環境があり、Xcodeがローカルにないため)。
-CI (GitHub Actions, macosランナー) 側で `xcodegen generate` を実行して `project.yml` からプロジェクトを生成し、その後ビルドする。
+## ビルド
 
 ```powershell
 # git
