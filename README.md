@@ -25,6 +25,7 @@ git push
 builder ios build --unsigned
 
 # 署名登録（初回のみ）
+builder signing csr
 builder signing setup --certificate ./development.cer --key ./ios-signing.key --profile ./app.mobileprovision
 
 # developmentプロファイルで署名ビルド
