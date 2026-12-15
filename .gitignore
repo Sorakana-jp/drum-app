@@ -1,0 +1,14 @@
+.DS_Store
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+build/
+dist/
+.swiftpm/
+work/
+signing/
+*.p12
+*.mobileprovision
+*.cer
+*.key
+*.ipa
