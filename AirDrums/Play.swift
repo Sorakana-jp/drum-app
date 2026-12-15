@@ -149,8 +149,7 @@ struct Stroke {
     }
 }
 
-// Corroborate partial frame-to-frame motion with the tracked foot's return.
-// Require a fresh lift and return for every hit, including the first registration.
+// Require a fresh lift and return for every kick.
 struct KickCycle {
     var lift = 0.0, drop = 0.0, upFrames = 0
     var held = false
@@ -185,36 +184,39 @@ struct KickCycle {
             if lift >= Tune.kickLift && upFrames >= Tune.kickFrames { reason = "pedalUp" }
             return false
         }
-        // A lift visible for more than one frame may return in one fast frame.
-        // Reject isolated up/down spikes with no intervening observation.
+        // A weak image match can hide part of an ascent. Require measured motion
+        // in both directions and a substantially larger excursion in the track.
+        let rise = startY-highest
+        let missed = lift > 0 && lift < Tune.kickLift && t-began <= Tune.kickWindow
+            && rise >= Tune.kickStrongDrop && rise-lift >= Tune.kickDrop
+        let pair = t-fired < Tune.kickPair
+        let shallow = pair || drop > 0 || dy > Tune.kickJitter
+        let minimum = shallow ? Tune.kickTravel : Tune.kickPartialLift
         if dy == 0 {
             if lift >= Tune.kickLift && drop == 0 { held = true; reason = "pedalUp" }
             if drop == 0 { highest = min(highest,y); return false }
-        } else if lift < Tune.kickPartialLift || (upFrames < Tune.kickFrames && !held) {
+        } else if !missed && (lift < minimum || (upFrames < Tune.kickFrames && !held)) {
             if dy <= Tune.kickJitter && lift > dy { lift -= dy; return false }
             clear(); return false
         }
         if dy > 0 { lastDown = t }
         drop += dy
         reason = "pedalDown"
-        // Both directions require measured motion.
         let full = lift >= Tune.kickLift && drop >= max(Tune.kickDrop,lift*Tune.kickFraction)
-        // Use a fallback only for incomplete motion estimates.
         let travel = y-highest
         let returned = lift >= Tune.kickLift && drop >= Tune.kickEvidence
             && travel >= Tune.kickDrop && travel-drop >= Tune.kickJitter
-        let strong = lift >= Tune.kickPartialLift && lift < Tune.kickLift
+        let strong = lift >= Tune.kickTravel && lift < Tune.kickLift
             && drop >= Tune.kickStrongDrop
-        // The second pedal stroke can be shorter. Require a new lift and
-        // corroborate the return in both the patch and the tracked position.
-        let second = t-fired < Tune.kickPair && lift >= Tune.kickPartialLift
-            && lift < Tune.kickStrongDrop && min(drop,travel) >= Tune.kickPartialLift
+        let second = pair && lift >= Tune.kickTravel
+            && lift < Tune.kickStrongDrop && min(drop,travel) >= Tune.kickTravel
             && drop >= lift*Tune.kickFraction
         let compact = t-began <= Tune.kickWindow && startY-highest >= Tune.kickStrongDrop
             && lift >= Tune.kickLift && drop >= Tune.kickEvidence && drop < Tune.kickDrop
             && travel >= Tune.kickTravel && travel-drop >= Tune.kickMissing
         let active = dy > 0 && (second || compact)
-        guard full || (upFrames >= Tune.kickFrames && (returned || strong || active)) else { return false }
+        let recovered = missed && drop >= Tune.kickStrongDrop && travel >= Tune.kickDrop
+        guard full || recovered || (upFrames >= Tune.kickFrames && (returned || strong || active)) else { return false }
         clear()
         guard t-fired >= Tune.kickInterval else { return false }
         fired = t; reason = "kick"

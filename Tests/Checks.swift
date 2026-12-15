@@ -27,6 +27,7 @@ import Foundation
         checkHat(kit)
         checkFastKick()
         checkPedalPair()
+        checkShallowKick()
         checkLateBrake()
         checkHands(kit)
         kit.reset(true)
@@ -128,6 +129,32 @@ import Foundation
         for (i,dy) in trace.enumerated() {
             let position = i == 8 ? 0.90 : 0.89
             precondition(!noise.step(dy,Double(i)*0.04,y:position), "Stale foot movement")
+        }
+    }
+    static func checkShallowKick() {
+        // Two short lifts, the second with most of its upward flow filtered out.
+        let trace: [(Double, Double)] = [
+            (0,0.920),(-0.00235,0.91765),(-0.00235,0.9153),
+            (0.003,0.9183),(0.005,0.9233),(0.006,0.9293),
+            (-0.0016,0.9277),(0,0.915),(0,0.908),(0,0.908),
+            (0.005,0.913),(0.004,0.917),(0.005,0.922)
+        ]
+        for measured in [true,false] {
+            var pedal = KickCycle()
+            var hits = [Int]()
+            for (i,sample) in trace.enumerated() {
+                let dy = !measured && i == 6 ? 0.0 : sample.0
+                if pedal.step(dy,Double(i)/60,y:sample.1) { hits.append(i) }
+            }
+            precondition(hits == (measured ? [5,12] : [5]), "Unconfirmed foot lift")
+        }
+        var pedal = KickCycle()
+        var y = 0.9
+        let pair = [0.0,-0.006,-0.006,0.012,0,0,0,-0.00235,-0.00235,0.0047]
+        for (i,dy) in pair.enumerated() {
+            y += dy
+            let hit = pedal.step(dy,Double(i)/60,y:y)
+            precondition(hit == (i == 3 || i == 9), "Shallow second kick")
         }
     }
     static func checkLateBrake() {
