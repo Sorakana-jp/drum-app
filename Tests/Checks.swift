@@ -10,6 +10,9 @@ import Foundation
         precondition(gate.update(seat,6) == 0)
         var kit = Kit()
         kit.pads = [seat,Point(x:0.25,y:0.5),Point(x:0.7,y:0.9)]
+        checkOriginalKick(kit)
+        // Exercise the retained motion-filtered alternative separately.
+        kit.originalKick = false
         let up = kit.pads.map { Point(x:$0.x,y:$0.y-0.025) }
         let foot = kit.pads[2]
         let half = Point(x:foot.x,y:(foot.y+up[2].y)/2)
@@ -26,6 +29,8 @@ import Foundation
         checkStillFoot(kit,foot)
         checkHat(kit)
         checkFastKick()
+        checkPedalPair()
+        checkLateBrake()
         checkHands(kit)
         kit.reset(true)
         precondition(kit.index == 2 && kit.counts == [0,0,0])
@@ -57,6 +62,30 @@ import Foundation
         precondition(kit.process([seat,seat,nil],11.05).count == 1)
         precondition(kit.counts == [2,0,0])
         print("AirDrums checks passed")
+    }
+    static func checkOriginalKick(_ original: Kit) {
+        var kit = original
+        kit.originalKick = true
+        let foot = kit.pads[2]
+        let raised = Point(x:foot.x,y:foot.y-0.02)
+        let near = Point(x:foot.x,y:foot.y-0.003)
+        kit.reset(true)
+        for i in 0..<Tune.targets[2] {
+            let t = 1+Double(i)*0.25
+            precondition(kit.process([nil,nil,raised],t).isEmpty)
+            precondition(kit.process([nil,nil,foot],t+0.03).isEmpty)
+            precondition(kit.process([nil,nil,foot],t+0.05).count == 1)
+        }
+        precondition(kit.playing && kit.counts[2] == 0)
+        // No optical-flow input: only the measured crossing may fire.
+        for t in [3.0,3.12] {
+            precondition(kit.process([nil,nil,raised],t).isEmpty)
+            precondition(kit.process([nil,nil,near],t+0.02).isEmpty)
+            let hits = kit.process([nil,nil,foot],t+0.04)
+            precondition(hits.count == 1 && hits[0].1 == .kick)
+            precondition(kit.process([nil,nil,foot],t+0.06).isEmpty)
+        }
+        precondition(kit.counts == [0,0,2])
     }
     static func checkStillFoot(_ original: Kit,_ foot: Point) {
         var kit = original
@@ -107,6 +136,42 @@ import Foundation
             let hit = partial.step(f.0,Double(i)/60,y:f.1)
             precondition(hit == (i == frames.count-1))
         }
+    }
+    static func checkPedalPair() {
+        var pedal = KickCycle()
+        let small = Tune.kickPartialLift*1.1
+        let first = Tune.kickLift*1.4
+        let steps: [Double] = [0,-first/2,-first/2,first,0,0,0,-small/2,-small/2,small,0,0]
+        var y = 0.9
+        var hits = [Int]()
+        for (i,dy) in steps.enumerated() {
+            y += dy
+            if pedal.step(dy,Double(i)/60,y:y) { hits.append(i) }
+        }
+        precondition(hits == [3,9], "Expected one kick per lift in a quick pair")
+        // Separated small movements must not accumulate into a pedal stroke.
+        var noise = KickCycle()
+        let trace = [0.0,-0.004,-0.005,0.001,0,0,0,0,0.004]
+        for (i,dy) in trace.enumerated() {
+            let position = i == 8 ? 0.90 : 0.89
+            precondition(!noise.step(dy,Double(i)*0.04,y:position), "Stale foot movement")
+        }
+    }
+    static func checkLateBrake() {
+        var stroke = Stroke()
+        let pad = Point(x:0.4,y:0.6)
+        let path = [0.530,0.550,0.560,0.565,0.567,0.5685]
+        for (i,y) in path.enumerated() {
+            let hit = stroke.step(Point(x:pad.x,y:y),Double(i)*0.03,pad,Tune.rise)
+            precondition((hit != nil) == (i == path.count-1), "Late snare deceleration")
+        }
+        var hat = Stroke()
+        let rise = Tune.rise*0.75*Tune.shortStroke
+        let low = Point(x:pad.x,y:pad.y-0.015)
+        let high = Point(x:pad.x,y:low.y-rise*0.9)
+        _ = hat.step(high,1,pad,rise,hat:true)
+        precondition(hat.step(low,1.02,pad,rise,hat:true) == nil)
+        precondition(hat.step(low,1.04,pad,rise,hat:true) != nil)
     }
     static func checkHands(_ original: Kit) {
         var kit = original
