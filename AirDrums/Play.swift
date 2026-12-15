@@ -10,9 +10,12 @@ enum Tune {
     static let shortStroke = 0.78, peakAge = 0.10
     static let sampleRate = 48000.0, voices = 24, buffer = 0.003
     static let targets = [4, 6, 4]
-    static let kickMatch = 0.85, kickPixels = 2, kickFrames = 2
-    static let kickLift = 0.012, kickDrop = 0.009, kickFraction = 0.65
-    static let kickWindow = 0.35, kickHold = 1.5, kickInterval = 0.10
+    static let kickMatch = 0.93, kickPixels = 1, kickFrames = 2
+    static let kickLift = 0.0075, kickDrop = 0.0066, kickFraction = 0.55
+    static let kickWindow = 0.45, kickHold = 1.5, kickInterval = 0.10
+    static let kickJitter = 0.002
+    static let hatSlope = 0.17, hatRange = 0.060, hatSeparation = 0.065
+    static let hatSwing = 0.018, hatReach = 0.145
 }
 
 enum Drum: Int, CaseIterable {
@@ -48,7 +51,8 @@ struct Stroke {
     var origin = 0.0
     var peakTime = -10.0
     var reason = "init"
-    mutating func step(_ p: Point, _ t: Double, _ pad: Point?, _ rise: Double) -> Point? {
+    mutating func step(_ p: Point, _ t: Double, _ pad: Point?, _ rise: Double,
+                       hat: Bool = false) -> Point? {
         defer { last = p; time = t }
         reason = "init"
         let dt = t - time
@@ -74,8 +78,10 @@ struct Stroke {
         let tip = reversing ? old : p
         let drop = tip.y - top
         reason = "motion"
+        // The right hand commonly moves diagonally across the body to the hat.
+        let slope = hat ? Tune.hatSlope : 0.30
         guard drop >= rise, fastest > Tune.hitSpeed,
-              drop > abs(tip.x-origin)*0.30 else { return nil }
+              drop > abs(tip.x-origin)*slope else { return nil }
         reason = "debounce"
         guard t-fired >= Tune.debounce else { return nil }
         let slowing = v < fastest * 0.38
@@ -84,7 +90,10 @@ struct Stroke {
             // Predict at most one frame and never fire solely on elapsed time.
             let lead = min(rise, max(0,v)*Tune.lead)
             let crossing = old.y < pad.y && p.y+lead >= pad.y && v > Tune.hitSpeed
-            let near = abs(tip.y-pad.y) <= Tune.nearPad
+            // Allow a full stroke to end above the registered plane. Small motions
+            // still need the original narrow band to avoid triggering on transit.
+            let tolerance = hat && drop >= Tune.hatSwing ? Tune.hatRange : Tune.nearPad
+            let near = abs(tip.y-pad.y) <= tolerance
             guard crossing || (slowing && near) else { return nil }
             reason = crossing ? "plane" : "brake"
         } else {
@@ -99,33 +108,42 @@ struct Stroke {
 // Integrate only measured frame-to-frame motion, never absolute joint jitter.
 // Require a fresh lift and return for every hit, including the first registration.
 struct KickCycle {
-    var lift = 0.0, drop = 0.0, upFrames = 0, downFrames = 0
+    var lift = 0.0, drop = 0.0, upFrames = 0
+    var held = false
     var last = -1.0, began = -1.0, fired = -10.0
     var reason = "lift"
     mutating func clear() {
-        lift = 0; drop = 0; upFrames = 0; downFrames = 0; reason = "lift"
+        lift = 0; drop = 0; upFrames = 0; held = false; reason = "lift"
     }
     mutating func step(_ delta: Double?, _ t: Double) -> Bool {
         defer { last = t }
         guard let dy = delta, t > last, t-last < Tune.maxGap else {
             clear(); return false
         }
-        let raised = upFrames >= Tune.kickFrames && lift >= Tune.kickLift
-        if t-began > (raised ? Tune.kickHold : Tune.kickWindow) { clear() }
+        if t-began > (lift >= Tune.kickLift ? Tune.kickHold : Tune.kickWindow) { clear() }
         if dy < 0 {
-            if downFrames > 0 { clear() }
+            if drop > 0 {
+                if -dy <= Tune.kickJitter { drop = max(0,drop+dy); return false }
+                clear()
+            }
             if upFrames == 0 { began = t }
             lift -= dy; upFrames += 1
             if lift >= Tune.kickLift && upFrames >= Tune.kickFrames { reason = "pedalUp" }
             return false
         }
-        guard dy > 0 else { return false }
-        guard lift >= Tune.kickLift, upFrames >= Tune.kickFrames else {
+        // A lift visible for more than one frame may return in one fast frame.
+        // Reject isolated up/down spikes with no intervening observation.
+        if dy == 0 {
+            if lift >= Tune.kickLift && drop == 0 { held = true; reason = "pedalUp" }
+            return false
+        }
+        guard lift >= Tune.kickLift, upFrames >= Tune.kickFrames || held else {
+            if dy <= Tune.kickJitter && lift > dy { lift -= dy; return false }
             clear(); return false
         }
-        drop += dy; downFrames += 1
+        drop += dy
         reason = "pedalDown"
-        guard downFrames >= Tune.kickFrames, drop >= max(Tune.kickDrop,lift*Tune.kickFraction)
+        guard drop >= max(Tune.kickDrop,lift*Tune.kickFraction)
         else { return false }
         clear()
         guard t-fired >= Tune.kickInterval else { return false }
@@ -165,7 +183,8 @@ struct Kit {
             else if foot { target = 2 }
             else {
                 target = pads[0].distance(p) <= pads[1].distance(p) ? 0 : 1
-                if abs(pads[target].x-p.x) > 0.17 || abs(pads[target].y-p.y) > 0.105 {
+                let reach = target == 1 && p.y < pads[1].y ? Tune.hatReach : 0.105
+                if abs(pads[target].x-p.x) > 0.17 || abs(pads[target].y-p.y) > reach {
                     strokes[i] = Stroke(); continue
                 }
             }
@@ -178,12 +197,13 @@ struct Kit {
                 guard triggered else { continue }
                 hit = p
             } else {
-                guard let point = strokes[i].step(p,t,playing ? pads[target] : nil,rise) else { continue }
+                guard let point = strokes[i].step(p,t,playing ? pads[target] : nil,rise,
+                                                  hat:target == 1) else { continue }
                 hit = point
             }
             let drum = Drum.allCases[target]
             if playing { counts[target] += 1; hits.append((i,drum)); continue }
-            if index == 1 && hit.distance(pads[0]) < 0.085 {
+            if index == 1 && hit.distance(pads[0]) < Tune.hatSeparation {
                 error = "スネアから離して"; continue
             }
             if let first = samples.first, first.distance(hit) > 0.115 {

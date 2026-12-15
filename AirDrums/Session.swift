@@ -101,7 +101,7 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             case .clear: self.lines.removeAll(keepingCapacity:true)
             case .save:
                 let url = FileManager.default.temporaryDirectory.appendingPathComponent("AirDrums-\(Int(Date().timeIntervalSince1970)).csv")
-                let header = "pts,arrival,posePTS,poseStart,poseEnd,trackStart,trackEnd,decision,scheduled,io,drops,stage,hits,row,hand0,hand1,foot,pads\n"
+                let header = "pts,arrival,posePTS,poseStart,poseEnd,trackStart,trackEnd,decision,scheduled,io,drops,stage,hits,row,hand0,hand1,foot,pads,kickDelta,kickLift,kickDrop\n"
                 let data = self.lines
                 DispatchQueue.global().async {
                     do {
@@ -172,7 +172,9 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                     return "\(xy(p)):\(kit.selected[i]):\(kit.strokes[i].reason)"
                 }.joined(separator:",")
                 let pads = kit.pads.map(xy).joined(separator:"|")
-                lines.append("\(t),\(arrival),\(pose.time),\(poseStart),\(poseEnd),\(start),\(end),\(decision),\(scheduled),\(sound.io),\(lost),\(stage),\(codes),\(lines.count+1),\(trace),\(pads)")
+                let delta = tracker.kickDelta.map { String($0) } ?? ""
+                let pedal = "\(delta),\(kit.kick.lift),\(kit.kick.drop)"
+                lines.append("\(t),\(arrival),\(pose.time),\(poseStart),\(poseEnd),\(start),\(end),\(decision),\(scheduled),\(sound.io),\(lost),\(stage),\(codes),\(lines.count+1),\(trace),\(pads),\(pedal)")
             }
             d.points = tracks
             d.playing = kit.playing

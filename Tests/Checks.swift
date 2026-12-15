@@ -24,6 +24,8 @@ import Foundation
             precondition(kit.process(kit.pads,start+0.08,kickDelta:0).isEmpty)
         }
         checkStillFoot(kit,foot)
+        checkHat(kit)
+        checkFastKick()
         kit.reset(true)
         precondition(kit.index == 2 && kit.counts == [0,0,0])
         // A fast rebound just above the calibrated plane used to erase the peak.
@@ -70,5 +72,41 @@ import Foundation
             precondition(kit.process([nil,nil,foot],30+Double(i)/60,kickDelta:dy).isEmpty)
         }
         precondition(kit.samples.count == original.samples.count && kit.counts == original.counts)
+    }
+    static func checkFastKick() {
+        var k = KickCycle()
+        let lift = Tune.kickLift*1.2
+        let motion: [Double] = [0,-lift/2,-lift/2,lift,0,0,0,0,0,-lift,0,lift]
+        var fired = [Int]()
+        for (i,dy) in motion.enumerated() {
+            if k.step(dy,Double(i)/60) { fired.append(i) }
+        }
+        precondition(fired == [3,11])
+    }
+    static func checkHat(_ original: Kit) {
+        var kit = original
+        let pad = kit.pads[1]
+        let near = (Tune.nearPad+Tune.hatRange)/2
+        let end = Point(x:pad.x,y:pad.y-near)
+        let start = Point(x:end.x+0.10,y:end.y-0.025)
+        let mid = Point(x:end.x+0.05,y:end.y-0.0125)
+        // Same diagonal stroke when registering and playing, with a rapid reversal.
+        for registering in [false,true] {
+            if registering { kit.reset(true); kit.reset(true) }
+            precondition(kit.process([nil,start,nil],12).isEmpty)
+            precondition(kit.process([nil,mid,nil],12.02).isEmpty)
+            precondition(kit.process([nil,end,nil],12.04).isEmpty)
+            let hits = kit.process([nil,mid,nil],12.06)
+            precondition(hits.count == 1 && hits[0].1 == .hat)
+        }
+        // The same tolerance must not leak into snare or horizontal motion.
+        var snare = Stroke()
+        _ = snare.step(Point(x:end.x,y:start.y),13,pad,Tune.rise)
+        precondition(snare.step(end,13.02,pad,Tune.rise) == nil)
+        precondition(snare.step(end,13.04,pad,Tune.rise) == nil)
+        var across = Stroke()
+        _ = across.step(Point(x:start.x,y:end.y),14,pad,Tune.rise,hat:true)
+        precondition(across.step(end,14.02,pad,Tune.rise,hat:true) == nil)
+        precondition(across.step(end,14.04,pad,Tune.rise,hat:true) == nil)
     }
 }

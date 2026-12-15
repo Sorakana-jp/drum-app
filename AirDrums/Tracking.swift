@@ -103,7 +103,7 @@ struct Tracker {
             if i == 2 {
                 // Only count a vertical match that clearly beats the stationary patch.
                 let reliable = Double(best) < Double(stationary)*Tune.kickMatch
-                    && abs(dy) >= Tune.kickPixels && abs(dy) >= abs(dx)
+                    && abs(dy) >= Tune.kickPixels && abs(dy)*2 >= abs(dx)
                 kickDelta = reliable ? Double(dy)/Double(h) : 0
             }
             var next = Point(x:p.x-Double(dx)/Double(w),y:p.y+Double(dy)/Double(h))
