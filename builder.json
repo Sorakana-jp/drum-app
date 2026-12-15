@@ -9,7 +9,9 @@
   "codemagic": {},
   "bitrise": {},
   "ios": {
-    "scheme": "AirDrums", "configuration": "Release"
+    "scheme": "AirDrums",
+    "bundleId": "jp.pronama.airdrums",
+    "configuration": "Release"
   },
   "flutter": {
     "watch": {}
@@ -19,7 +21,7 @@
   "mobai": {},
   "profiles": {
     "development": {
-      "distribution": "development"
+      "distribution": "development", "configuration": "Release"
     }
   }
 }
