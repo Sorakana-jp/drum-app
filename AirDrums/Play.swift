@@ -178,8 +178,13 @@ struct KickCycle {
         // Filtered motion can omit pieces of either half. Absolute travel alone
         // never fires: both alternatives require measured motion in both directions.
         let full = lift >= Tune.kickLift && drop >= max(Tune.kickDrop,lift*Tune.kickFraction)
-        let returned = lift >= Tune.kickLift && drop >= Tune.kickEvidence && y-highest >= Tune.kickDrop
-        let strong = lift >= Tune.kickPartialLift && drop >= Tune.kickStrongDrop
+        // A normal half-return must still wait for kickFraction. Use a fallback
+        // only if flow missed part of the return or the lift was under-recorded.
+        let travel = y-highest
+        let returned = lift >= Tune.kickLift && drop >= Tune.kickEvidence
+            && travel >= Tune.kickDrop && travel-drop >= Tune.kickJitter
+        let strong = lift >= Tune.kickPartialLift && lift < Tune.kickLift
+            && drop >= Tune.kickStrongDrop
         guard full || (upFrames >= Tune.kickFrames && (returned || strong)) else { return false }
         clear()
         guard t-fired >= Tune.kickInterval else { return false }

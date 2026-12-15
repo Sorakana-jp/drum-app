@@ -85,6 +85,21 @@ import Foundation
             if k.step(dy,Double(i)/60,y:y) { fired.append(i) }
         }
         precondition(fired == [3,11])
+        // A fully observed stroke must not take either missing-motion fallback.
+        var normal = KickCycle()
+        let half = Tune.kickStrongDrop + Tune.kickJitter
+        let rest = 0.9
+        _ = normal.step(nil,0,y:rest)
+        _ = normal.step(-half,0.02,y:rest-half)
+        _ = normal.step(-half,0.04,y:rest-2*half)
+        precondition(!normal.step(half,0.06,y:rest-half), "Kick fired at half travel")
+        precondition(normal.step(half,0.08,y:rest), "Kick missed full return")
+        var weakLift = KickCycle()
+        let small = Tune.kickPartialLift*0.6
+        _ = weakLift.step(nil,0,y:rest)
+        _ = weakLift.step(-small,0.02,y:rest-small)
+        _ = weakLift.step(-small,0.04,y:rest-2*small)
+        precondition(weakLift.step(half,0.06,y:rest), "Partial lift fallback missed")
         // Low-confidence portions of the return are missing from filtered flow.
         var partial = KickCycle()
         let frames = [(0.0,0.90),(-0.01,0.89),(-0.01,0.88),(0.004,0.889)]
