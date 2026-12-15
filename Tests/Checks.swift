@@ -10,9 +10,6 @@ import Foundation
         precondition(gate.update(seat,6) == 0)
         var kit = Kit()
         kit.pads = [seat,Point(x:0.25,y:0.5),Point(x:0.7,y:0.9)]
-        checkOriginalKick(kit)
-        // Exercise the retained motion-filtered alternative separately.
-        kit.originalKick = false
         let up = kit.pads.map { Point(x:$0.x,y:$0.y-0.025) }
         let foot = kit.pads[2]
         let half = Point(x:foot.x,y:(foot.y+up[2].y)/2)
@@ -62,30 +59,6 @@ import Foundation
         precondition(kit.process([seat,seat,nil],11.05).count == 1)
         precondition(kit.counts == [2,0,0])
         print("AirDrums checks passed")
-    }
-    static func checkOriginalKick(_ original: Kit) {
-        var kit = original
-        kit.originalKick = true
-        let foot = kit.pads[2]
-        let raised = Point(x:foot.x,y:foot.y-0.02)
-        let near = Point(x:foot.x,y:foot.y-0.003)
-        kit.reset(true)
-        for i in 0..<Tune.targets[2] {
-            let t = 1+Double(i)*0.25
-            precondition(kit.process([nil,nil,raised],t).isEmpty)
-            precondition(kit.process([nil,nil,foot],t+0.03).isEmpty)
-            precondition(kit.process([nil,nil,foot],t+0.05).count == 1)
-        }
-        precondition(kit.playing && kit.counts[2] == 0)
-        // No optical-flow input: only the measured crossing may fire.
-        for t in [3.0,3.12] {
-            precondition(kit.process([nil,nil,raised],t).isEmpty)
-            precondition(kit.process([nil,nil,near],t+0.02).isEmpty)
-            let hits = kit.process([nil,nil,foot],t+0.04)
-            precondition(hits.count == 1 && hits[0].1 == .kick)
-            precondition(kit.process([nil,nil,foot],t+0.06).isEmpty)
-        }
-        precondition(kit.counts == [0,0,2])
     }
     static func checkStillFoot(_ original: Kit,_ foot: Point) {
         var kit = original
@@ -168,7 +141,7 @@ import Foundation
         var hat = Stroke()
         let rise = Tune.rise*0.75*Tune.shortStroke
         let low = Point(x:pad.x,y:pad.y-0.015)
-        let high = Point(x:pad.x,y:low.y-rise*0.9)
+        let high = Point(x:pad.x,y:low.y-rise*0.75)
         _ = hat.step(high,1,pad,rise,hat:true)
         precondition(hat.step(low,1.02,pad,rise,hat:true) == nil)
         precondition(hat.step(low,1.04,pad,rise,hat:true) != nil)
@@ -192,6 +165,19 @@ import Foundation
         _ = hand.step(start,22,pad,Tune.rise)
         hand.translate(shift)
         precondition(hand.step(pad,22.02,pad,Tune.rise) == nil)
+        // A small downward patch movement following a lift can be confirmed by Vision.
+        let delta = Point(x:0,y:0.025)
+        let high = Point(x:pad.x,y:pad.y-0.08)
+        for lifted in [false,true] {
+            var s = Stroke()
+            _ = s.step(lifted ? pad : high,23,pad,Tune.rise)
+            _ = s.step(high,23.04,pad,Tune.rise)
+            s.translate(delta,wrist:pad)
+            let tip = Point(x:pad.x,y:high.y+delta.y+0.005)
+            let hit = s.step(tip,23.06,pad,Tune.rise)
+            precondition((hit != nil) == lifted, "Wrist confirmation requires a lift")
+            precondition(s.step(tip,23.08,pad,Tune.rise) == nil)
+        }
     }
     static func checkHat(_ original: Kit) {
         var kit = original

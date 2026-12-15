@@ -157,7 +157,7 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             let end = now()
             analyzed += 1
             let stage = kit.index
-            for i in 0..<2 { kit.strokes[i].translate(tracker.offsets[i]) }
+            for i in 0..<2 { kit.strokes[i].translate(tracker.offsets[i],wrist:pose.points[i]) }
             let hits = kit.process(tracks,t,kickDelta:tracker.kickDelta)
             let decision = now()
             sound.play(hits)

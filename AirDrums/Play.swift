@@ -2,14 +2,15 @@
 import Foundation
 
 enum Tune {
-    static let originalKick = true
     static let hold = 3.0, poseLife = 0.55, maxGap = 0.12
     static let confidence: Float = 0.28
     static let posePeriod = 0.09, uiPeriod = 0.045
     static let hitSpeed = 0.095, rise = 0.011, debounce = 0.075
     static let lead = 0.016, nearPad = 0.032, rebound = 0.60
     static let shortStroke = 0.78, peakAge = 0.10
-    static let playingPeakAge = 0.14, hatBrakeFactor = 0.80
+    static let playingPeakAge = 0.14, hatBrakeFactor = 0.70
+    static let correctionBand = 0.020...0.055, snareTravel = 0.0035, snareReach = 0.060
+    static let liftSpeed = 0.19, liftAge = 0.26, recoveryGap = 0.24
     static let sampleRate = 48000.0, voices = 24, buffer = 0.003
     static let targets = [4, 6, 4]
     static let kickMatch = 0.93, kickPixels = 1, kickFrames = 2
@@ -77,49 +78,34 @@ struct Stroke {
     var time = 0.0, fired = -10.0
     var top = 1.0, bottom = 0.0, fastest = 0.0
     var armed = true
-    var origin = 0.0, peakTime = -10.0
+    var origin = 0.0, peakTime = -10.0, lifted = -10.0
+    var correctedWrist: Point?
     var reason = "init"
     // A change of tracking coordinates is not a stroke or a rebound.
-    mutating func translate(_ correction: Point) {
+    mutating func translate(_ correction: Point, wrist: Point? = nil) {
+        correctedWrist = Tune.correctionBand.contains(correction.y) ? wrist : nil
         guard let old = last else { return }
         last = old.shifted(correction)
         top += correction.y; bottom += correction.y; origin += correction.x
     }
     mutating func step(_ p: Point, _ t: Double, _ pad: Point?, _ rise: Double,
-                       hat: Bool = false, pedal: Bool = false) -> Point? {
-        defer { last = p; time = t }
+                       hat: Bool = false) -> Point? {
+        defer { last = p; time = t; correctedWrist = nil }
         reason = "init"
         let dt = t - time
         guard let old = last, dt > 0, dt < Tune.maxGap, old.distance(p) < 0.13 else {
-            top = p.y; bottom = p.y; origin = p.x; fastest = 0; armed = true
+            top = p.y; bottom = p.y; origin = p.x; fastest = 0; armed = true; lifted = -10
             return nil
         }
         let v = (p.y - old.y) / dt
+        if v < -Tune.liftSpeed { lifted = t }
         bottom = max(bottom,p.y)
         if !armed {
             reason = "rebound"
-            guard bottom - p.y >= rise * (pedal ? 0.65 : Tune.rebound) else { return nil }
+            guard bottom - p.y >= rise * Tune.rebound else { return nil }
             armed = true; top = p.y; origin = p.x; fastest = 0
         }
-        // Original pedal: use measured crossings without prediction or peak expiry.
-        if pedal {
-            reason = "original"
-            if p.y <= top || v < -Tune.hitSpeed {
-                top = p.y; origin = p.x; fastest = 0
-            }
-            fastest = max(fastest,v)
-            let drop = p.y - top
-            guard drop >= rise, fastest > Tune.hitSpeed, t-fired >= Tune.debounce,
-                  drop > abs(p.x-origin)*0.24 else { return nil }
-            let slowing = v < fastest * 0.38 && v >= -0.04
-            if let pad {
-                let crossing = old.y < pad.y && p.y >= pad.y && v > Tune.hitSpeed
-                guard crossing || (slowing && abs(p.y-pad.y) < rise*1.5) else { return nil }
-            } else if !slowing && v >= 0 { return nil }
-            reason = "kick"
-            fired = t; armed = false; bottom = max(old.y,p.y)
-            return v < 0 ? old : p
-        }
+        // Evaluate the last downward sample before a sharp reversal clears the stroke.
         let reversing = v < -0.04
         defer {
             if reversing || p.y <= top { top = p.y; origin = p.x; fastest = 0 }
@@ -128,6 +114,13 @@ struct Stroke {
         if v > fastest || t-peakTime > peakAge { fastest = v; peakTime = t }
         let tip = reversing ? old : p
         let drop = tip.y - top
+        // A wrist correction can confirm an observed lift and partial descent, never fire alone.
+        if !hat, let pad, let wrist = correctedWrist, t-fired > Tune.recoveryGap,
+           t-lifted < Tune.liftAge, v >= 0, drop >= Tune.snareTravel,
+           abs(wrist.y-pad.y) < Tune.nearPad, abs(p.y-pad.y) < Tune.snareReach {
+            fired = t; armed = false; bottom = p.y; reason = "wrist"
+            return p
+        }
         reason = "motion"
         // The right hand commonly moves diagonally across the body to the hat.
         let slope = hat ? Tune.hatSlope : 0.30
@@ -142,7 +135,7 @@ struct Stroke {
             // Predict at most one frame and never fire solely on elapsed time.
             let lead = min(rise, max(0,v)*Tune.lead)
             let crossing = old.y < pad.y && p.y+lead >= pad.y && v > Tune.hitSpeed
-            // Small movements still require the narrow band.
+            // Keep the narrow band for small movements.
             let tolerance = hat && drop >= Tune.hatSwing ? Tune.hatRange : Tune.nearPad
             let near = abs(tip.y-pad.y) <= tolerance
             guard crossing || (slowing && near) else { return nil }
@@ -156,11 +149,13 @@ struct Stroke {
     }
 }
 
+// Corroborate partial frame-to-frame motion with the tracked foot's return.
 // Require a fresh lift and return for every hit, including the first registration.
 struct KickCycle {
     var lift = 0.0, drop = 0.0, upFrames = 0
     var held = false
-    var highest = 1.0, startY = 1.0, lastDown = -10.0
+    var highest = 1.0
+    var startY = 1.0, lastDown = -10.0
     var last = -1.0, began = -1.0, fired = -10.0
     var reason = "lift"
     mutating func clear() {
@@ -172,7 +167,8 @@ struct KickCycle {
             clear(); return false
         }
         if t-began > (lift >= Tune.kickLift ? Tune.kickHold : Tune.kickWindow) { clear() }
-        // Separate idle jitter from a held lift.
+        // A paused descent must not add unrelated shoe jitter to a later tap.
+        // A tiny twitch at the top of a clearly raised foot is still a hold.
         if drop > 0 && t-lastDown > Tune.kickPause &&
             (drop > Tune.kickJitter || lift < Tune.kickStrongDrop) { clear() }
         if dy < 0 {
@@ -189,7 +185,8 @@ struct KickCycle {
             if lift >= Tune.kickLift && upFrames >= Tune.kickFrames { reason = "pedalUp" }
             return false
         }
-        // Reject isolated up/down spikes.
+        // A lift visible for more than one frame may return in one fast frame.
+        // Reject isolated up/down spikes with no intervening observation.
         if dy == 0 {
             if lift >= Tune.kickLift && drop == 0 { held = true; reason = "pedalUp" }
             if drop == 0 { highest = min(highest,y); return false }
@@ -200,15 +197,16 @@ struct KickCycle {
         if dy > 0 { lastDown = t }
         drop += dy
         reason = "pedalDown"
-        // Require measured motion in both directions.
+        // Both directions require measured motion.
         let full = lift >= Tune.kickLift && drop >= max(Tune.kickDrop,lift*Tune.kickFraction)
-        // Fall back only when motion estimates are incomplete.
+        // Use a fallback only for incomplete motion estimates.
         let travel = y-highest
         let returned = lift >= Tune.kickLift && drop >= Tune.kickEvidence
             && travel >= Tune.kickDrop && travel-drop >= Tune.kickJitter
         let strong = lift >= Tune.kickPartialLift && lift < Tune.kickLift
             && drop >= Tune.kickStrongDrop
-        // A short second stroke still needs a fresh lift.
+        // The second pedal stroke can be shorter. Require a new lift and
+        // corroborate the return in both the patch and the tracked position.
         let second = t-fired < Tune.kickPair && lift >= Tune.kickPartialLift
             && lift < Tune.kickStrongDrop && min(drop,travel) >= Tune.kickPartialLift
             && drop >= lift*Tune.kickFraction
@@ -225,7 +223,6 @@ struct KickCycle {
 }
 
 struct Kit {
-    var originalKick = Tune.originalKick
     var kick = KickCycle()
     var pads: [Point] = []
     var strokes = Array(repeating: Stroke(), count: 3)
@@ -233,7 +230,8 @@ struct Kit {
     var counts = [0,0,0]
     var index: Int { pads.count }
     var playing: Bool { index == 3 }
-    var error = "", selected = [-1,-1,-1]
+    var error = ""
+    var selected = [-1,-1,-1]
     mutating func reset(_ back: Bool) {
         kick = KickCycle()
         if back && !pads.isEmpty { pads.removeLast() }
@@ -261,16 +259,16 @@ struct Kit {
                 }
             }
             selected[i] = target
-            let rise = Tune.rise * [1.25,0.75,0.6][target] * (playing && !foot ? Tune.shortStroke : 1)
+            let rise = Tune.rise * [1.25,0.75,0.6][target] * (playing ? Tune.shortStroke : 1)
             let hit: Point
-            if foot && !originalKick {
+            if foot {
                 let triggered = kick.step(kickDelta,t,y:p.y)
                 strokes[i].reason = kick.reason
                 guard triggered else { continue }
                 hit = p
             } else {
                 guard let point = strokes[i].step(p,t,playing ? pads[target] : nil,rise,
-                                                  hat:target == 1,pedal:foot) else { continue }
+                                                  hat:target == 1) else { continue }
                 hit = point
             }
             let drum = Drum.allCases[target]
@@ -286,9 +284,10 @@ struct Kit {
                 let mid = samples.count/2
                 pads.append(Point(x:samples.map { $0.x }.sorted()[mid],
                                   y:samples.map { $0.y }.sorted()[mid] - rise*0.3))
+                // Keep the latch on the final pedal hit across the mode switch.
                 let pedal = kick
                 reset(false)
-                if playing && !originalKick { kick = pedal; strokes[i].reason = pedal.reason }
+                if playing { kick = pedal; strokes[i].reason = pedal.reason }
                 break
             }
         }
