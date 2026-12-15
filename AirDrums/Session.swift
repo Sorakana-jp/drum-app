@@ -157,7 +157,7 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             let end = now()
             analyzed += 1
             let stage = kit.index
-            let hits = kit.process(tracks,t)
+            let hits = kit.process(tracks,t,kickDelta:tracker.kickDelta)
             let decision = now()
             sound.play(hits)
             let scheduled = hits.isEmpty ? "" : String(now())

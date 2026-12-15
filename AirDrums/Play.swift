@@ -10,6 +10,9 @@ enum Tune {
     static let shortStroke = 0.78, peakAge = 0.10
     static let sampleRate = 48000.0, voices = 24, buffer = 0.003
     static let targets = [4, 6, 4]
+    static let kickMatch = 0.85, kickPixels = 2, kickFrames = 2
+    static let kickLift = 0.012, kickDrop = 0.009, kickFraction = 0.65
+    static let kickWindow = 0.35, kickHold = 1.5, kickInterval = 0.10
 }
 
 enum Drum: Int, CaseIterable {
@@ -93,7 +96,46 @@ struct Stroke {
     }
 }
 
+// Integrate only measured frame-to-frame motion, never absolute joint jitter.
+// Require a fresh lift and return for every hit, including the first registration.
+struct KickCycle {
+    var lift = 0.0, drop = 0.0, upFrames = 0, downFrames = 0
+    var last = -1.0, began = -1.0, fired = -10.0
+    var reason = "lift"
+    mutating func clear() {
+        lift = 0; drop = 0; upFrames = 0; downFrames = 0; reason = "lift"
+    }
+    mutating func step(_ delta: Double?, _ t: Double) -> Bool {
+        defer { last = t }
+        guard let dy = delta, t > last, t-last < Tune.maxGap else {
+            clear(); return false
+        }
+        let raised = upFrames >= Tune.kickFrames && lift >= Tune.kickLift
+        if t-began > (raised ? Tune.kickHold : Tune.kickWindow) { clear() }
+        if dy < 0 {
+            if downFrames > 0 { clear() }
+            if upFrames == 0 { began = t }
+            lift -= dy; upFrames += 1
+            if lift >= Tune.kickLift && upFrames >= Tune.kickFrames { reason = "pedalUp" }
+            return false
+        }
+        guard dy > 0 else { return false }
+        guard lift >= Tune.kickLift, upFrames >= Tune.kickFrames else {
+            clear(); return false
+        }
+        drop += dy; downFrames += 1
+        reason = "pedalDown"
+        guard downFrames >= Tune.kickFrames, drop >= max(Tune.kickDrop,lift*Tune.kickFraction)
+        else { return false }
+        clear()
+        guard t-fired >= Tune.kickInterval else { return false }
+        fired = t; reason = "kick"
+        return true
+    }
+}
+
 struct Kit {
+    var kick = KickCycle()
     var pads: [Point] = []
     var strokes = Array(repeating: Stroke(), count: 3)
     var samples: [Point] = []
@@ -103,15 +145,19 @@ struct Kit {
     var error = ""
     var selected = [-1,-1,-1]
     mutating func reset(_ back: Bool) {
+        kick = KickCycle()
         if back && !pads.isEmpty { pads.removeLast() }
         samples = []; error = ""; counts = [0,0,0]
         strokes = Array(repeating: Stroke(), count: 3)
     }
-    mutating func process(_ tracks: [Point?], _ t: Double) -> [(Int,Drum)] {
+    mutating func process(_ tracks: [Point?], _ t: Double, kickDelta: Double? = nil) -> [(Int,Drum)] {
         var hits: [(Int,Drum)] = []
         for i in 0..<3 {
             selected[i] = -1
-            guard let p = tracks[i] else { strokes[i] = Stroke(); continue }
+            guard let p = tracks[i] else {
+                if i == 2 { kick.clear() }
+                strokes[i] = Stroke(); continue
+            }
             let foot = i == 2
             if !playing && (foot != (index == 2)) { continue }
             let target: Int
@@ -125,7 +171,16 @@ struct Kit {
             }
             selected[i] = target
             let rise = Tune.rise * [1.25,0.75,0.6][target] * (playing ? Tune.shortStroke : 1)
-            guard let hit = strokes[i].step(p,t,playing ? pads[target] : nil,rise) else { continue }
+            let hit: Point
+            if foot {
+                let triggered = kick.step(kickDelta,t)
+                strokes[i].reason = kick.reason
+                guard triggered else { continue }
+                hit = p
+            } else {
+                guard let point = strokes[i].step(p,t,playing ? pads[target] : nil,rise) else { continue }
+                hit = point
+            }
             let drum = Drum.allCases[target]
             if playing { counts[target] += 1; hits.append((i,drum)); continue }
             if index == 1 && hit.distance(pads[0]) < 0.085 {
@@ -140,9 +195,9 @@ struct Kit {
                 pads.append(Point(x:samples.map { $0.x }.sorted()[mid],
                                   y:samples.map { $0.y }.sorted()[mid] - rise*0.3))
                 // Keep the latch on the final pedal hit across the mode switch.
-                let pedal = strokes[i]
+                let pedal = kick
                 reset(false)
-                if playing { strokes[i] = pedal }
+                if playing { kick = pedal; strokes[i].reason = pedal.reason }
                 break
             }
         }

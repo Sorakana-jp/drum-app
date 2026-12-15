@@ -48,11 +48,14 @@ struct Pose {
 
 struct Tracker {
     var points = [Point?](repeating:nil,count:4)
+    // nil means re-acquisition. A Vision anchor correction is never pedal travel.
+    private(set) var kickDelta: Double?
     private var previous: CVPixelBuffer?
     private var timestamp = 0.0
     private var anchorTime = -1.0
     // The camera is upright and unmirrored. Screen coordinates are mirrored once.
     mutating func move(_ frame: CVPixelBuffer, _ t: Double, _ pose: Pose) -> [Point?] {
+        kickDelta = nil
         defer { previous = frame; timestamp = t; anchorTime = pose.time }
         guard pose.points.count == 4, t-pose.time < Tune.poseLife else {
             points = Array(repeating:nil,count:4); return points
@@ -91,11 +94,18 @@ struct Tracker {
                 if cost < best { best = cost; dx = u; dy = v }
             }
             check(0,0)
+            let stationary = best
             let range = i < 2 ? 8 : 4
             for v in -range...range { for u in -range...range { check(u*step,v*step) } }
             let u0 = dx, v0 = dy
             for v in (v0-step)...(v0+step) { for u in (u0-step)...(u0+step) { check(u,v) } }
             if best > 81*46 { points[i] = nil; continue }
+            if i == 2 {
+                // Only count a vertical match that clearly beats the stationary patch.
+                let reliable = Double(best) < Double(stationary)*Tune.kickMatch
+                    && abs(dy) >= Tune.kickPixels && abs(dy) >= abs(dx)
+                kickDelta = reliable ? Double(dy)/Double(h) : 0
+            }
             var next = Point(x:p.x-Double(dx)/Double(w),y:p.y+Double(dy)/Double(h))
             // Limit slow drift without injecting full pose jumps as strikes.
             if pose.time != anchorTime {

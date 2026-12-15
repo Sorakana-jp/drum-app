@@ -11,11 +11,19 @@ import Foundation
         var kit = Kit()
         kit.pads = [seat,Point(x:0.25,y:0.5),Point(x:0.7,y:0.9)]
         let up = kit.pads.map { Point(x:$0.x,y:$0.y-0.025) }
-        precondition(kit.process(up,7).isEmpty)
-        precondition(kit.process(kit.pads,7.03).count == 3)
-        precondition(kit.process(kit.pads,7.05).isEmpty)
-        precondition(kit.process(up,7.08).isEmpty)
-        precondition(kit.process(kit.pads,7.14).count == 3)
+        let foot = kit.pads[2]
+        let half = Point(x:foot.x,y:(foot.y+up[2].y)/2)
+        let travel = foot.y-half.y
+        // Establish a resting foot, then align the second down frame with both hands.
+        precondition(kit.process([nil,nil,foot],6.94).isEmpty)
+        for start in [6.96,7.08] {
+            precondition(kit.process([up[0],up[1],half],start,kickDelta:-travel).isEmpty)
+            precondition(kit.process(up,start+0.02,kickDelta:-travel).isEmpty)
+            precondition(kit.process([up[0],up[1],half],start+0.04,kickDelta:travel).isEmpty)
+            precondition(kit.process(kit.pads,start+0.06,kickDelta:travel).count == 3)
+            precondition(kit.process(kit.pads,start+0.08,kickDelta:0).isEmpty)
+        }
+        checkStillFoot(kit,foot)
         kit.reset(true)
         precondition(kit.index == 2 && kit.counts == [0,0,0])
         // A fast rebound just above the calibrated plane used to erase the peak.
@@ -31,18 +39,36 @@ import Foundation
         precondition(early.step(low,9,seat,rise) == nil)
         precondition(early.step(Point(x:seat.x,y:seat.y-0.005),9.02,seat,rise) != nil)
         precondition(early.step(seat,9.04,seat,rise) == nil)
-        let foot = Point(x:0.7,y:0.9)
+        checkStillFoot(kit,foot)
         kit.samples = Array(repeating:foot,count:Tune.targets[2]-1)
-        precondition(kit.process([nil,nil,up[2]],10).isEmpty)
-        precondition(kit.process([nil,nil,foot],10.02).isEmpty)
-        precondition(kit.process([nil,nil,foot],10.04).count == 1)
-        precondition(kit.playing && !kit.strokes[2].armed)
-        precondition(kit.process([nil,nil,foot],10.08).isEmpty)
+        precondition(kit.process([nil,nil,foot],9.96).isEmpty)
+        precondition(kit.process([nil,nil,half],9.98,kickDelta:-travel).isEmpty)
+        precondition(kit.process([nil,nil,up[2]],10,kickDelta:-travel).isEmpty)
+        precondition(kit.process([nil,nil,half],10.02,kickDelta:travel).isEmpty)
+        precondition(kit.process([nil,nil,foot],10.04,kickDelta:travel).count == 1)
+        precondition(kit.playing && kit.kick.lift == 0)
+        precondition(kit.process([nil,nil,foot],10.08,kickDelta:0).isEmpty)
         // Independent hands may alternate on the same pad inside one debounce interval.
         precondition(kit.process([up[0],up[0],nil],11).isEmpty)
         precondition(kit.process([seat,up[0],nil],11.02).count == 1)
         precondition(kit.process([seat,seat,nil],11.05).count == 1)
         precondition(kit.counts == [2,0,0])
         print("AirDrums checks passed")
+    }
+    static func checkStillFoot(_ original: Kit,_ foot: Point) {
+        var kit = original
+        // Anchor oscillation alone could repeatedly satisfy the old generic Stroke.
+        for i in 0..<600 {
+            let offset = i%12 < 6 ? Tune.kickLift : 0
+            let p = Point(x:foot.x,y:foot.y-offset)
+            precondition(kit.process([nil,nil,p],20+Double(i)/60,kickDelta:0).isEmpty)
+        }
+        let d = Tune.kickLift
+        // Single-frame spikes, small jitter and a lost track during the lift.
+        let noise: [Double?] = [-d,d,-d/4,-d/4,d/4,d/4,-d,-d,nil,d,d]
+        for (i,dy) in noise.enumerated() {
+            precondition(kit.process([nil,nil,foot],30+Double(i)/60,kickDelta:dy).isEmpty)
+        }
+        precondition(kit.samples.count == original.samples.count && kit.counts == original.counts)
     }
 }
