@@ -26,6 +26,7 @@ import Foundation
         checkStillFoot(kit,foot)
         checkHat(kit)
         checkFastKick()
+        checkHands(kit)
         kit.reset(true)
         precondition(kit.index == 2 && kit.counts == [0,0,0])
         // A fast rebound just above the calibrated plane used to erase the peak.
@@ -78,10 +79,39 @@ import Foundation
         let lift = Tune.kickLift*1.2
         let motion: [Double] = [0,-lift/2,-lift/2,lift,0,0,0,0,0,-lift,0,lift]
         var fired = [Int]()
+        var y = 0.9
         for (i,dy) in motion.enumerated() {
-            if k.step(dy,Double(i)/60) { fired.append(i) }
+            y += dy
+            if k.step(dy,Double(i)/60,y:y) { fired.append(i) }
         }
         precondition(fired == [3,11])
+        // Low-confidence portions of the return are missing from filtered flow.
+        var partial = KickCycle()
+        let frames = [(0.0,0.90),(-0.01,0.89),(-0.01,0.88),(0.004,0.889)]
+        for (i,f) in frames.enumerated() {
+            let hit = partial.step(f.0,Double(i)/60,y:f.1)
+            precondition(hit == (i == frames.count-1))
+        }
+    }
+    static func checkHands(_ original: Kit) {
+        var kit = original
+        let pad = kit.pads[0]
+        let raised = Point(x:pad.x,y:pad.y-0.03)
+        precondition(kit.process([raised,raised,nil],20).isEmpty)
+        let both = kit.process([pad,pad,nil],20.02)
+        precondition(both.count == 2 && both.allSatisfy { $0.1 == .snare })
+        var history = HandHistory()
+        let stray = Point(x:pad.x,y:pad.y-0.16)
+        _ = history.align(stray,at:21,anchor:pad,exposure:20.9,updated:false)
+        let next = Point(x:pad.x,y:stray.y-0.04)
+        let shift = history.align(next,at:21.03,anchor:pad,exposure:21,updated:true)
+        precondition(shift.y > 0.08 && shift.y < 0.10)
+        // Moving the reference frame across a pad cannot itself produce a note.
+        var hand = Stroke()
+        let start = Point(x:pad.x,y:pad.y-shift.y)
+        _ = hand.step(start,22,pad,Tune.rise)
+        hand.translate(shift)
+        precondition(hand.step(pad,22.02,pad,Tune.rise) == nil)
     }
     static func checkHat(_ original: Kit) {
         var kit = original

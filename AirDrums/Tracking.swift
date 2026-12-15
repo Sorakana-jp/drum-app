@@ -48,6 +48,8 @@ struct Pose {
 
 struct Tracker {
     var points = [Point?](repeating:nil,count:4)
+    private var hands = [HandHistory(),HandHistory()]
+    private(set) var offsets = [Point(x:0,y:0),Point(x:0,y:0)]
     // nil means re-acquisition. A Vision anchor correction is never pedal travel.
     private(set) var kickDelta: Double?
     private var previous: CVPixelBuffer?
@@ -56,6 +58,7 @@ struct Tracker {
     // The camera is upright and unmirrored. Screen coordinates are mirrored once.
     mutating func move(_ frame: CVPixelBuffer, _ t: Double, _ pose: Pose) -> [Point?] {
         kickDelta = nil
+        offsets[0] = Point(x:0,y:0); offsets[1] = Point(x:0,y:0)
         defer { previous = frame; timestamp = t; anchorTime = pose.time }
         guard pose.points.count == 4, t-pose.time < Tune.poseLife else {
             points = Array(repeating:nil,count:4); return points
@@ -76,7 +79,8 @@ struct Tracker {
               let b = CVPixelBufferGetBaseAddressOfPlane(frame,0)?.assumingMemoryBound(to:UInt8.self) else { return points }
         for i in points.indices {
             let anchor = pose.points[i]
-            guard let p = points[i], p.distance(anchor) < (i < 2 ? 0.23 : 0.09) else {
+            guard let p = points[i], i < 2 || p.distance(anchor) < 0.09 else {
+                if i < 2 { hands[i] = HandHistory() }
                 points[i] = pose.time == anchorTime ? nil : anchor; continue
             }
             let x = Int((1-p.x)*Double(w)), y = Int(p.y*Double(h))
@@ -107,8 +111,12 @@ struct Tracker {
                 kickDelta = reliable ? Double(dy)/Double(h) : 0
             }
             var next = Point(x:p.x-Double(dx)/Double(w),y:p.y+Double(dy)/Double(h))
-            // Limit slow drift without injecting full pose jumps as strikes.
-            if pose.time != anchorTime {
+            if i < 2 {
+                let shift = hands[i].align(next,at:t,anchor:anchor,exposure:pose.time,
+                                           updated:pose.time != anchorTime)
+                offsets[i] = shift
+                next = next.shifted(shift)
+            } else if pose.time != anchorTime {
                 next.x += max(-0.003,min(0.003,(anchor.x-next.x)*0.12))
                 next.y += max(-0.001,min(0.001,(anchor.y-next.y)*0.10))
             }
