@@ -29,6 +29,7 @@ import Foundation
         checkPedalPair()
         checkShallowKick()
         checkLateBrake()
+        checkWristReturn()
         checkHands(kit)
         kit.reset(true)
         precondition(kit.index == 2 && kit.counts == [0,0,0])
@@ -78,83 +79,52 @@ import Foundation
         precondition(kit.samples.count == original.samples.count && kit.counts == original.counts)
     }
     static func checkFastKick() {
-        var k = KickCycle()
+        var pedal = KickCycle()
         let lift = Tune.kickLift*1.2
         let motion: [Double] = [0,-lift/2,-lift/2,lift,0,0,0,0,0,-lift,0,lift]
-        var fired = [Int]()
-        var y = 0.9
         for (i,dy) in motion.enumerated() {
-            y += dy
-            if k.step(dy,Double(i)/60,y:y) { fired.append(i) }
+            let hit = pedal.step(dy,Double(i)/60)
+            precondition(hit == (i == 3 || i == 11))
         }
-        precondition(fired == [3,11])
-        // A fully observed stroke must not take either missing-motion fallback.
+        // A change of the displayed foot coordinate no longer supplies missing travel.
         var normal = KickCycle()
-        let half = Tune.kickStrongDrop + Tune.kickJitter
-        let rest = 0.9
-        _ = normal.step(nil,0,y:rest)
-        _ = normal.step(-half,0.02,y:rest-half)
-        _ = normal.step(-half,0.04,y:rest-2*half)
-        precondition(!normal.step(half,0.06,y:rest-half), "Kick fired at half travel")
-        precondition(normal.step(half,0.08,y:rest), "Kick missed full return")
-        var weakLift = KickCycle()
-        let small = Tune.kickPartialLift*0.6
-        _ = weakLift.step(nil,0,y:rest)
-        _ = weakLift.step(-small,0.02,y:rest-small)
-        _ = weakLift.step(-small,0.04,y:rest-2*small)
-        precondition(weakLift.step(half,0.06,y:rest), "Partial lift fallback missed")
-        // Low-confidence portions of the return are missing from filtered flow.
-        var partial = KickCycle()
-        let frames = [(0.0,0.90),(-0.01,0.89),(-0.01,0.88),(0.004,0.889)]
-        for (i,f) in frames.enumerated() {
-            let hit = partial.step(f.0,Double(i)/60,y:f.1)
-            precondition(hit == (i == frames.count-1))
-        }
+        let half = 0.014
+        _ = normal.step(nil,0)
+        _ = normal.step(-half,0.02)
+        _ = normal.step(-half,0.04)
+        precondition(!normal.step(half,0.06), "Kick fired at half travel")
+        precondition(normal.step(half,0.08), "Kick missed full return")
     }
     static func checkPedalPair() {
         var pedal = KickCycle()
-        let small = Tune.kickPartialLift*1.1
+        let small = Tune.kickPairLift*1.1
         let first = Tune.kickLift*1.4
         let steps: [Double] = [0,-first/2,-first/2,first,0,0,0,-small/2,-small/2,small,0,0]
-        var y = 0.9
         var hits = [Int]()
         for (i,dy) in steps.enumerated() {
-            y += dy
-            if pedal.step(dy,Double(i)/60,y:y) { hits.append(i) }
+            if pedal.step(dy,Double(i)/60) { hits.append(i) }
         }
         precondition(hits == [3,9], "Expected one kick per lift in a quick pair")
-        // Separated small movements must not accumulate into a pedal stroke.
         var noise = KickCycle()
         let trace = [0.0,-0.004,-0.005,0.001,0,0,0,0,0.004]
         for (i,dy) in trace.enumerated() {
-            let position = i == 8 ? 0.90 : 0.89
-            precondition(!noise.step(dy,Double(i)*0.04,y:position), "Stale foot movement")
+            precondition(!noise.step(dy,Double(i)*0.04), "Stale foot movement")
         }
     }
     static func checkShallowKick() {
-        // Two short lifts, the second with most of its upward flow filtered out.
-        let trace: [(Double, Double)] = [
-            (0,0.920),(-0.00235,0.91765),(-0.00235,0.9153),
-            (0.003,0.9183),(0.005,0.9233),(0.006,0.9293),
-            (-0.0016,0.9277),(0,0.915),(0,0.908),(0,0.908),
-            (0.005,0.913),(0.004,0.917),(0.005,0.922)
-        ]
-        for measured in [true,false] {
+        precondition(PedalFlow.consensus([-12,0,0]).pixels == 0)
+        precondition(PedalFlow.consensus([-5,-5,-6,4,4]).pixels == 0)
+        precondition(PedalFlow.consensus([3,4,20,-1]).pixels == 4)
+        precondition(PedalFlow.consensus([-7,-4,-3,-2]).pixels == -3.5)
+        // One noisy column moving through a full stroke must not sound.
+        for moving in [false,true] {
             var pedal = KickCycle()
-            var hits = [Int]()
-            for (i,sample) in trace.enumerated() {
-                let dy = !measured && i == 6 ? 0.0 : sample.0
-                if pedal.step(dy,Double(i)/60,y:sample.1) { hits.append(i) }
+            let pixels = [0,-3,-3,0,2,3,2,0,0,-3,-3,0,5]
+            for (i,dy) in pixels.enumerated() {
+                let columns = moving ? [dy,dy,dy,0] : [dy,0,0,0]
+                let hit = pedal.step(PedalFlow.consensus(columns).pixels/1280,Double(i)/60)
+                precondition(hit == (moving && (i == 5 || i == 12)))
             }
-            precondition(hits == (measured ? [5,12] : [5]), "Unconfirmed foot lift")
-        }
-        var pedal = KickCycle()
-        var y = 0.9
-        let pair = [0.0,-0.006,-0.006,0.012,0,0,0,-0.00235,-0.00235,0.0047]
-        for (i,dy) in pair.enumerated() {
-            y += dy
-            let hit = pedal.step(dy,Double(i)/60,y:y)
-            precondition(hit == (i == 3 || i == 9), "Shallow second kick")
         }
     }
     static func checkLateBrake() {
@@ -172,6 +142,22 @@ import Foundation
         _ = hat.step(high,1,pad,rise,hat:true)
         precondition(hat.step(low,1.02,pad,rise,hat:true) == nil)
         precondition(hat.step(low,1.04,pad,rise,hat:true) != nil)
+    }
+    static func checkWristReturn() {
+        let pad = Point(x:0.32,y:0.627)
+        let high = Point(x:pad.x,y:0.54)
+        let wrist = Point(x:pad.x,y:0.58)
+        let shift = Point(x:0,y:0.023)
+        for fresh in [false,true] {
+            var s = Stroke()
+            _ = s.step(pad,1,pad,Tune.rise)
+            s.translate(Point(x:0,y:0),wrist:high,exposure:1.01)
+            _ = s.step(high,1.04,pad,Tune.rise)
+            s.translate(shift,wrist:wrist,exposure:fresh ? 1.11 : 1.01)
+            let tip = high.shifted(shift)
+            precondition((s.step(tip,1.14,pad,Tune.rise) != nil) == fresh)
+            precondition(s.step(tip,1.16,pad,Tune.rise) == nil)
+        }
     }
     static func checkHands(_ original: Kit) {
         var kit = original
@@ -227,6 +213,14 @@ import Foundation
         _ = snare.step(Point(x:end.x,y:start.y),13,pad,Tune.rise)
         precondition(snare.step(end,13.02,pad,Tune.rise) == nil)
         precondition(snare.step(end,13.04,pad,Tune.rise) == nil)
+        // A brief sideways jump should not rearm the same hand mid-swing.
+        var swing = Stroke()
+        let trace = [(0.40,0.47),(0.40,0.50),(0.40,0.52),(0.375,0.513),
+                     (0.375,0.529),(0.375,0.538),(0.375,0.538)]
+        for (i,p) in trace.enumerated() {
+            let hit = swing.step(Point(x:p.0,y:p.1),15+Double(i)/60,pad,Tune.rise*0.75,hat:true)
+            precondition((hit != nil) == (i == 1))
+        }
         var across = Stroke()
         _ = across.step(Point(x:start.x,y:end.y),14,pad,Tune.rise,hat:true)
         precondition(across.step(end,14.02,pad,Tune.rise,hat:true) == nil)

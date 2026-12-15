@@ -13,13 +13,14 @@ enum Tune {
     static let liftSpeed = 0.19, liftAge = 0.26, recoveryGap = 0.24
     static let sampleRate = 48000.0, voices = 24, buffer = 0.003
     static let targets = [4, 6, 4]
-    static let kickMatch = 0.93, kickPixels = 1, kickFrames = 2
-    static let kickLift = 0.0075, kickDrop = 0.0066, kickFraction = 0.55
-    static let kickWindow = 0.45, kickHold = 1.5, kickInterval = 0.085
-    static let kickPair = 0.36, kickPause = 0.14, kickReverseTime = 0.065
-    static let kickReverse = 0.0032, kickTravel = 0.0045, kickMissing = 0.001
-    static let kickJitter = 0.002
-    static let kickPartialLift = 0.005, kickEvidence = 0.003, kickStrongDrop = 0.012
+    static let snareSwing = 0.014, wristDrop = 0.015...0.090, wristGap = 0.16
+    static let wristShift = 0.008, wristReach = 0.075
+    static let hatSideRatio = 2.5, hatRebound = 0.010
+    static let kickVotes = 3, kickFrames = 2
+    static let kickLift = 0.004, kickDrop = 0.0034, kickFraction = 0.55
+    static let kickWindow = 0.32, kickHold = 0.70, kickInterval = 0.085
+    static let kickPair = 0.36, kickPause = 0.12, kickJitter = 0.0016
+    static let kickPairLift = 0.0032, kickHeldLift = 0.0075
     static let handSlack = 0.014, handGain = 0.65, handHistory = 0.25
     static let hatSlope = 0.17, hatRange = 0.060, hatSeparation = 0.065
     static let hatSwing = 0.018, hatReach = 0.145
@@ -80,17 +81,28 @@ struct Stroke {
     var armed = true
     var origin = 0.0, peakTime = -10.0, lifted = -10.0
     var correctedWrist: Point?
+    var priorWrist: Point?, priorExposure = -1.0
+    var wristReturn = false
     var reason = "init"
     // A change of tracking coordinates is not a stroke or a rebound.
-    mutating func translate(_ correction: Point, wrist: Point? = nil) {
-        correctedWrist = Tune.correctionBand.contains(correction.y) ? wrist : nil
+    mutating func translate(_ correction: Point, wrist: Point? = nil, exposure: Double? = nil) {
+        wristReturn = false
+        // Compare distinct camera exposures, never repeated copies of one pose.
+        if let wrist, let exposure, exposure > priorExposure {
+            if let priorWrist, exposure-priorExposure < Tune.wristGap,
+               correction.y > Tune.wristShift && Tune.wristDrop.contains(wrist.y-priorWrist.y) {
+                wristReturn = true
+            }
+            priorWrist = wrist; priorExposure = exposure
+        }
+        correctedWrist = (wristReturn || Tune.correctionBand.contains(correction.y)) ? wrist : nil
         guard let old = last else { return }
         last = old.shifted(correction)
         top += correction.y; bottom += correction.y; origin += correction.x
     }
     mutating func step(_ p: Point, _ t: Double, _ pad: Point?, _ rise: Double,
                        hat: Bool = false) -> Point? {
-        defer { last = p; time = t; correctedWrist = nil }
+        defer { last = p; time = t; correctedWrist = nil; wristReturn = false }
         reason = "init"
         let dt = t - time
         guard let old = last, dt > 0, dt < Tune.maxGap, old.distance(p) < 0.13 else {
@@ -103,6 +115,9 @@ struct Stroke {
         if !armed {
             reason = "rebound"
             guard bottom - p.y >= rise * Tune.rebound else { return nil }
+            // A sideways patch jump during a downswing is not a new hat lift.
+            if hat && v < 0 && bottom-p.y < Tune.hatRebound
+                && abs(p.x-old.x) > Tune.hatSideRatio*(old.y-p.y) { return nil }
             armed = true; top = p.y; origin = p.x; fastest = 0
         }
         // Evaluate the last downward sample before a sharp reversal clears the stroke.
@@ -116,10 +131,15 @@ struct Stroke {
         let drop = tip.y - top
         // A wrist correction can confirm an observed lift and partial descent, never fire alone.
         if !hat, let pad, let wrist = correctedWrist, t-fired > Tune.recoveryGap,
-           t-lifted < Tune.liftAge, v >= 0, drop >= Tune.snareTravel,
-           abs(wrist.y-pad.y) < Tune.nearPad, abs(p.y-pad.y) < Tune.snareReach {
-            fired = t; armed = false; bottom = p.y; reason = "wrist"
-            return p
+           t-lifted < Tune.liftAge {
+            let partial = v >= 0 && drop >= Tune.snareTravel
+                && abs(wrist.y-pad.y) < Tune.nearPad && abs(p.y-pad.y) < Tune.snareReach
+            let returned = wristReturn && abs(wrist.y-pad.y) < Tune.snareReach
+                && abs(p.y-pad.y) < Tune.wristReach
+            if partial || returned {
+                fired = t; armed = false; bottom = p.y; reason = returned ? "return" : "wrist"
+                return p
+            }
         }
         reason = "motion"
         // The right hand commonly moves diagonally across the body to the hat.
@@ -137,7 +157,8 @@ struct Stroke {
             let crossing = old.y < pad.y && p.y+lead >= pad.y && v > Tune.hitSpeed
             // Keep the narrow band for small movements.
             let tolerance = hat && drop >= Tune.hatSwing ? Tune.hatRange : Tune.nearPad
-            let near = abs(tip.y-pad.y) <= tolerance
+            let shortSnare = !hat && tip.y < pad.y && t-lifted < Tune.liftAge && drop >= Tune.snareSwing
+            let near = abs(tip.y-pad.y) <= (shortSnare ? Tune.snareReach : tolerance)
             guard crossing || (slowing && near) else { return nil }
             reason = crossing ? "plane" : "brake"
         } else {
@@ -149,74 +170,49 @@ struct Stroke {
     }
 }
 
-// Require a fresh lift and return for every kick.
+// Only use the median of columns agreeing on direction. A single drifting
+// patch or a Vision correction cannot arm the pedal.
+enum PedalFlow {
+    static func consensus(_ shifts: [Int]) -> (pixels: Double, votes: Int) {
+        let up = shifts.filter { $0 < 0 }, down = shifts.filter { $0 > 0 }
+        let side = up.count > down.count ? up : down
+        let n = side.count
+        guard n >= Tune.kickVotes, 3*n >= 2*(up.count+down.count) else { return (0,n) }
+        let ordered = side.sorted()
+        return (Double(ordered[(n-1)/2]+ordered[n/2])/2,n)
+    }
+}
+
 struct KickCycle {
     var lift = 0.0, drop = 0.0, upFrames = 0
-    var held = false
-    var highest = 1.0
-    var startY = 1.0, lastDown = -10.0
+    var held = false, lastDown = -10.0
     var last = -1.0, began = -1.0, fired = -10.0
     var reason = "lift"
     mutating func clear() {
-        lift = 0; drop = 0; upFrames = 0; held = false; highest = 1; reason = "lift"
+        lift = 0; drop = 0; upFrames = 0; held = false; reason = "lift"
     }
-    mutating func step(_ delta: Double?, _ t: Double, y: Double) -> Bool {
+    mutating func step(_ delta: Double?, _ t: Double) -> Bool {
         defer { last = t }
-        guard let dy = delta, t > last, t-last < Tune.maxGap else {
-            clear(); return false
-        }
-        if t-began > (lift >= Tune.kickLift ? Tune.kickHold : Tune.kickWindow) { clear() }
-        // A paused descent must not add unrelated shoe jitter to a later tap.
-        // A tiny twitch at the top of a clearly raised foot is still a hold.
-        if drop > 0 && t-lastDown > Tune.kickPause &&
-            (drop > Tune.kickJitter || lift < Tune.kickStrongDrop) { clear() }
-        if dy < 0 {
-            if drop > 0 {
-                let brief = lift >= Tune.kickLift && t-lastDown < Tune.kickReverseTime
-                if -dy <= (brief ? Tune.kickReverse : Tune.kickJitter) {
-                    drop = max(0,drop+dy); highest = min(highest,y); return false
-                }
-                clear()
-            }
-            if upFrames == 0 { began = t; highest = y; startY = y-dy }
-            lift -= dy; upFrames += 1
-            highest = min(highest,y)
-            if lift >= Tune.kickLift && upFrames >= Tune.kickFrames { reason = "pedalUp" }
+        guard let dy = delta, t > last, t-last < Tune.maxGap else { clear(); return false }
+        let window = lift >= Tune.kickHeldLift ? Tune.kickHold : Tune.kickWindow
+        if t-began > window || (drop > 0 && t-lastDown > Tune.kickPause) { clear() }
+        if dy == 0 {
+            if upFrames > 0 && drop == 0 { held = true }
             return false
         }
-        // A weak image match can hide part of an ascent. Require measured motion
-        // in both directions and a substantially larger excursion in the track.
-        let rise = startY-highest
-        let missed = lift > 0 && lift < Tune.kickLift && t-began <= Tune.kickWindow
-            && rise >= Tune.kickStrongDrop && rise-lift >= Tune.kickDrop
-        let pair = t-fired < Tune.kickPair
-        let shallow = pair || drop > 0 || dy > Tune.kickJitter
-        let minimum = shallow ? Tune.kickTravel : Tune.kickPartialLift
-        if dy == 0 {
-            if lift >= Tune.kickLift && drop == 0 { held = true; reason = "pedalUp" }
-            if drop == 0 { highest = min(highest,y); return false }
-        } else if !missed && (lift < minimum || (upFrames < Tune.kickFrames && !held)) {
-            if dy <= Tune.kickJitter && lift > dy { lift -= dy; return false }
-            clear(); return false
+        if dy < 0 {
+            if drop > 0 {
+                if -dy <= Tune.kickJitter { drop = max(0,drop+dy); return false }
+                clear()
+            }
+            if upFrames == 0 { began = t }
+            lift -= dy; upFrames += 1; reason = "pedalUp"
+            return false
         }
-        if dy > 0 { lastDown = t }
-        drop += dy
-        reason = "pedalDown"
-        let full = lift >= Tune.kickLift && drop >= max(Tune.kickDrop,lift*Tune.kickFraction)
-        let travel = y-highest
-        let returned = lift >= Tune.kickLift && drop >= Tune.kickEvidence
-            && travel >= Tune.kickDrop && travel-drop >= Tune.kickJitter
-        let strong = lift >= Tune.kickTravel && lift < Tune.kickLift
-            && drop >= Tune.kickStrongDrop
-        let second = pair && lift >= Tune.kickTravel
-            && lift < Tune.kickStrongDrop && min(drop,travel) >= Tune.kickTravel
-            && drop >= lift*Tune.kickFraction
-        let compact = t-began <= Tune.kickWindow && startY-highest >= Tune.kickStrongDrop
-            && lift >= Tune.kickLift && drop >= Tune.kickEvidence && drop < Tune.kickDrop
-            && travel >= Tune.kickTravel && travel-drop >= Tune.kickMissing
-        let active = dy > 0 && (second || compact)
-        let recovered = missed && drop >= Tune.kickStrongDrop && travel >= Tune.kickDrop
-        guard full || recovered || (upFrames >= Tune.kickFrames && (returned || strong || active)) else { return false }
+        let minimum = t-fired < Tune.kickPair ? Tune.kickPairLift : Tune.kickLift
+        guard lift >= minimum, upFrames >= Tune.kickFrames || held else { clear(); return false }
+        lastDown = t; drop += dy; reason = "pedalDown"
+        guard drop >= max(Tune.kickDrop,lift*Tune.kickFraction) else { return false }
         clear()
         guard t-fired >= Tune.kickInterval else { return false }
         fired = t; reason = "kick"
@@ -264,7 +260,7 @@ struct Kit {
             let rise = Tune.rise * [1.25,0.75,0.6][target] * (playing ? Tune.shortStroke : 1)
             let hit: Point
             if foot {
-                let triggered = kick.step(kickDelta,t,y:p.y)
+                let triggered = kick.step(kickDelta,t)
                 strokes[i].reason = kick.reason
                 guard triggered else { continue }
                 hit = p

@@ -1,4 +1,4 @@
-// AirDrums: Vision periodically anchors four inexpensive luma patch trackers.
+// AirDrums: Vision periodically anchors hand patches and a multi-column pedal tracker.
 import AVFoundation
 import Vision
 
@@ -46,25 +46,83 @@ struct Pose {
     }
 }
 
+// Sample across the instep and toe. Compare old and new at the SAME image
+// coordinates, even when the latest ankle estimate moves the search area.
+private enum FootColumns {
+    static let halfCount = 7, minimumGain = 20, travelCost = 2
+    static let above = 0.05, below = 0.07, search = 0.022
+    static let spacing = 0.0055, sampleStep = 0.0026
+    // Three adjacent pixels per row; smooth vertically to avoid one-pixel aliasing.
+    private static func luma(_ p: UnsafePointer<UInt8>, _ k: Int, _ stride: Int) -> Int {
+        func sum(_ i: Int) -> Int { Int(p[i-1])+Int(p[i])+Int(p[i+1]) }
+        return (sum(k-stride)+2*sum(k)+sum(k+stride))/12
+    }
+    static func measure(_ a: UnsafePointer<UInt8>, _ b: UnsafePointer<UInt8>,
+                        _ sa: Int, _ sb: Int, _ w: Int, _ h: Int, _ center: Point) -> (Double,Int) {
+        let height = Double(h)
+        let x = Int((1-center.x)*Double(w)), y = Int(center.y*height)
+        let step = max(1,Int((height*sampleStep).rounded()))
+        let pitch = max(1,Int((height*spacing).rounded()))
+        let first = max(1,y-Int(above*height)), end = min(h-1,y+Int(below*height))
+        let limit = max(1,Int((search*height).rounded()))
+        guard end-first >= 12*step else { return (0,0) }
+        var votes = [Int]()
+        var old = [Int](), still = [Int]()
+        var column = [Int](repeating:0,count:h)
+        for i in -halfCount...halfCount {
+            let u = x+i*pitch
+            guard u > 0 && u+1 < w else { continue }
+            old.removeAll(keepingCapacity:true); still.removeAll(keepingCapacity:true)
+            for row in max(1,first-limit)..<min(h-1,end+limit) {
+                let k = row*sb+u
+                column[row] = luma(b,k,sb)
+            }
+            for row in stride(from:first,to:end,by:step) {
+                let k = row*sa+u
+                let value = luma(a,k,sa)
+                old.append(value); still.append(abs(value-column[row]))
+            }
+            if still.reduce(0,+) < minimumGain { continue }
+            var best = minimumGain-1, shift = 0
+            for d in -limit...limit where d != 0 {
+                var gain = -abs(d)*travelCost
+                // Only compare overlapping rows so leaving the frame earns no credit.
+                for j in old.indices {
+                    let row = first+j*step+d
+                    if row > 0 && row < h-1 { gain += still[j]-abs(old[j]-column[row]) }
+                }
+                if gain > best { best = gain; shift = d }
+            }
+            if shift != 0 { votes.append(shift) }
+        }
+        let result = PedalFlow.consensus(votes)
+        return (result.pixels/height,result.votes)
+    }
+}
+
 struct Tracker {
     var points = [Point?](repeating:nil,count:4)
     private var hands = [HandHistory(),HandHistory()]
     private(set) var offsets = [Point(x:0,y:0),Point(x:0,y:0)]
     // nil means re-acquisition. A Vision anchor correction is never pedal travel.
     private(set) var kickDelta: Double?
+    private(set) var kickSupport = 0
+    private var footCenter: Point?
     private var previous: CVPixelBuffer?
     private var timestamp = 0.0
     private var anchorTime = -1.0
     // The camera is upright and unmirrored. Screen coordinates are mirrored once.
     mutating func move(_ frame: CVPixelBuffer, _ t: Double, _ pose: Pose) -> [Point?] {
-        kickDelta = nil
+        kickDelta = nil; kickSupport = 0
         offsets[0] = Point(x:0,y:0); offsets[1] = Point(x:0,y:0)
         defer { previous = frame; timestamp = t; anchorTime = pose.time }
         guard pose.points.count == 4, t-pose.time < Tune.poseLife else {
             points = Array(repeating:nil,count:4); return points
         }
         guard let old = previous, t-timestamp < Tune.maxGap,
-              CVPixelBufferGetWidth(old) == CVPixelBufferGetWidth(frame) else {
+              CVPixelBufferGetWidthOfPlane(old,0) == CVPixelBufferGetWidthOfPlane(frame,0),
+              CVPixelBufferGetHeightOfPlane(old,0) == CVPixelBufferGetHeightOfPlane(frame,0) else {
+            footCenter = pose.points[2]
             points = pose.points.map { Optional($0) }; return points
         }
         CVPixelBufferLockBaseAddress(old,.readOnly)
@@ -79,6 +137,23 @@ struct Tracker {
               let b = CVPixelBufferGetBaseAddressOfPlane(frame,0)?.assumingMemoryBound(to:UInt8.self) else { return points }
         for i in points.indices {
             let anchor = pose.points[i]
+            if i == 2 {
+                guard var center = footCenter, center.distance(anchor) < 0.09,
+                      let prior = points[i] else {
+                    footCenter = anchor; points[i] = anchor; continue
+                }
+                if pose.time != anchorTime {
+                    center.x += (anchor.x-center.x)*0.25
+                    center.y += (anchor.y-center.y)*0.25
+                    footCenter = center
+                }
+                let (dy,count) = FootColumns.measure(a,b,sa,sb,w,h,center)
+                kickDelta = dy; kickSupport = count
+                // The display follows the foot; its gradual recentering is never pedal input.
+                let y = prior.y+dy+(center.y-prior.y)*0.04
+                points[i] = Point(x:center.x,y:min(1,max(0,y)))
+                continue
+            }
             guard let p = points[i], i < 2 || p.distance(anchor) < 0.09 else {
                 if i < 2 { hands[i] = HandHistory() }
                 points[i] = pose.time == anchorTime ? nil : anchor; continue
@@ -98,18 +173,11 @@ struct Tracker {
                 if cost < best { best = cost; dx = u; dy = v }
             }
             check(0,0)
-            let stationary = best
             let range = i < 2 ? 8 : 4
             for v in -range...range { for u in -range...range { check(u*step,v*step) } }
             let u0 = dx, v0 = dy
             for v in (v0-step)...(v0+step) { for u in (u0-step)...(u0+step) { check(u,v) } }
             if best > 81*46 { points[i] = nil; continue }
-            if i == 2 {
-                // Only count a vertical match that clearly beats the stationary patch.
-                let reliable = Double(best) < Double(stationary)*Tune.kickMatch
-                    && abs(dy) >= Tune.kickPixels && abs(dy)*2 >= abs(dx)
-                kickDelta = reliable ? Double(dy)/Double(h) : 0
-            }
             var next = Point(x:p.x-Double(dx)/Double(w),y:p.y+Double(dy)/Double(h))
             if i < 2 {
                 let shift = hands[i].align(next,at:t,anchor:anchor,exposure:pose.time,
