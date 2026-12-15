@@ -6,6 +6,8 @@ enum Tune {
     static let confidence: Float = 0.28
     static let posePeriod = 0.09, uiPeriod = 0.045
     static let hitSpeed = 0.095, rise = 0.011, debounce = 0.075
+    static let lead = 0.016, nearPad = 0.032, rebound = 0.60
+    static let shortStroke = 0.78, peakAge = 0.10
     static let sampleRate = 48000.0, voices = 24, buffer = 0.003
     static let targets = [4, 6, 4]
 }
@@ -41,8 +43,11 @@ struct Stroke {
     var top = 1.0, bottom = 0.0, fastest = 0.0
     var armed = true
     var origin = 0.0
+    var peakTime = -10.0
+    var reason = "init"
     mutating func step(_ p: Point, _ t: Double, _ pad: Point?, _ rise: Double) -> Point? {
         defer { last = p; time = t }
+        reason = "init"
         let dt = t - time
         guard let old = last, dt > 0, dt < Tune.maxGap, old.distance(p) < 0.13 else {
             top = p.y; bottom = p.y; origin = p.x; fastest = 0; armed = true
@@ -51,21 +56,38 @@ struct Stroke {
         let v = (p.y - old.y) / dt
         bottom = max(bottom,p.y)
         if !armed {
-            guard bottom - p.y >= rise * 0.65 else { return nil }
+            reason = "rebound"
+            guard bottom - p.y >= rise * Tune.rebound else { return nil }
             armed = true; top = p.y; origin = p.x; fastest = 0
         }
-        if p.y <= top || v < -Tune.hitSpeed {
-            top = p.y; origin = p.x; fastest = 0
+        // Evaluate the last downward sample before a sharp reversal clears the stroke.
+        let reversing = v < -0.04
+        defer {
+            if reversing || p.y <= top {
+                top = p.y; origin = p.x; fastest = 0
+            }
         }
-        fastest = max(fastest,v)
-        let drop = p.y - top
-        guard drop >= rise, fastest > Tune.hitSpeed, t-fired >= Tune.debounce,
-              drop > abs(p.x-origin)*0.24 else { return nil }
-        let slowing = v < fastest * 0.38 && v >= -0.04
+        if v > fastest || t-peakTime > Tune.peakAge { fastest = v; peakTime = t }
+        let tip = reversing ? old : p
+        let drop = tip.y - top
+        reason = "motion"
+        guard drop >= rise, fastest > Tune.hitSpeed,
+              drop > abs(tip.x-origin)*0.30 else { return nil }
+        reason = "debounce"
+        guard t-fired >= Tune.debounce else { return nil }
+        let slowing = v < fastest * 0.38
+        reason = "approach"
         if let pad {
-            let crossing = old.y < pad.y && p.y >= pad.y && v > Tune.hitSpeed
-            guard crossing || (slowing && abs(p.y-pad.y) < rise*1.5) else { return nil }
-        } else if !slowing && v >= 0 { return nil }
+            // Predict at most one frame and never fire solely on elapsed time.
+            let lead = min(rise, max(0,v)*Tune.lead)
+            let crossing = old.y < pad.y && p.y+lead >= pad.y && v > Tune.hitSpeed
+            let near = abs(tip.y-pad.y) <= Tune.nearPad
+            guard crossing || (slowing && near) else { return nil }
+            reason = crossing ? "plane" : "brake"
+        } else {
+            guard slowing else { return nil }
+            reason = "register"
+        }
         fired = t; armed = false; bottom = max(old.y,p.y)
         return v < 0 ? old : p
     }
@@ -79,6 +101,7 @@ struct Kit {
     var index: Int { pads.count }
     var playing: Bool { index == 3 }
     var error = ""
+    var selected = [-1,-1,-1]
     mutating func reset(_ back: Bool) {
         if back && !pads.isEmpty { pads.removeLast() }
         samples = []; error = ""; counts = [0,0,0]
@@ -87,6 +110,7 @@ struct Kit {
     mutating func process(_ tracks: [Point?], _ t: Double) -> [(Int,Drum)] {
         var hits: [(Int,Drum)] = []
         for i in 0..<3 {
+            selected[i] = -1
             guard let p = tracks[i] else { strokes[i] = Stroke(); continue }
             let foot = i == 2
             if !playing && (foot != (index == 2)) { continue }
@@ -99,7 +123,8 @@ struct Kit {
                     strokes[i] = Stroke(); continue
                 }
             }
-            let rise = Tune.rise * [1.25,0.75,0.6][target]
+            selected[i] = target
+            let rise = Tune.rise * [1.25,0.75,0.6][target] * (playing ? Tune.shortStroke : 1)
             guard let hit = strokes[i].step(p,t,playing ? pads[target] : nil,rise) else { continue }
             let drum = Drum.allCases[target]
             if playing { counts[target] += 1; hits.append((i,drum)); continue }
@@ -114,7 +139,10 @@ struct Kit {
                 let mid = samples.count/2
                 pads.append(Point(x:samples.map { $0.x }.sorted()[mid],
                                   y:samples.map { $0.y }.sorted()[mid] - rise*0.3))
+                // Keep the latch on the final pedal hit across the mode switch.
+                let pedal = strokes[i]
                 reset(false)
+                if playing { strokes[i] = pedal }
                 break
             }
         }

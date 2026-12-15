@@ -101,7 +101,7 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             case .clear: self.lines.removeAll(keepingCapacity:true)
             case .save:
                 let url = FileManager.default.temporaryDirectory.appendingPathComponent("AirDrums-\(Int(Date().timeIntervalSince1970)).csv")
-                let header = "pts,arrival,posePTS,poseStart,poseEnd,trackStart,trackEnd,decision,scheduled,io,drops,stage,hits\n"
+                let header = "pts,arrival,posePTS,poseStart,poseEnd,trackStart,trackEnd,decision,scheduled,io,drops,stage,hits,row,hand0,hand1,foot,pads\n"
                 let data = self.lines
                 DispatchQueue.global().async {
                     do {
@@ -131,7 +131,11 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 let result = Pose.detect(image,t)
                 let end = self.now()
                 self.queue.async {
-                    self.pose = result; self.busy = false; self.poseStart = start; self.poseEnd = end
+                    self.busy = false
+                    // Keep tracking from the last valid anchors during a brief occlusion.
+                    // The original pose timestamp still expires at Tune.poseLife.
+                    if self.ready && result.points.isEmpty && t-self.pose.time < Tune.poseLife { return }
+                    self.pose = result; self.poseStart = start; self.poseEnd = end
                 }
             }
         }
@@ -160,7 +164,15 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if !hits.isEmpty { lastHit = t; flash = hits.map { $0.1.rawValue } }
             let codes = hits.map { "\($0.0)-\($0.1.rawValue)" }.joined(separator:"|")
             if lines.count < 80000 {
-                lines.append("\(t),\(arrival),\(pose.time),\(poseStart),\(poseEnd),\(start),\(end),\(decision),\(scheduled),\(sound.io),\(lost),\(stage),\(codes)")
+                func xy(_ point: Point) -> String {
+                    "\(Int(point.x*10000)):\(Int(point.y*10000))"
+                }
+                let trace = (0..<3).map { i -> String in
+                    guard let p = tracks[i] else { return "missing" }
+                    return "\(xy(p)):\(kit.selected[i]):\(kit.strokes[i].reason)"
+                }.joined(separator:",")
+                let pads = kit.pads.map(xy).joined(separator:"|")
+                lines.append("\(t),\(arrival),\(pose.time),\(poseStart),\(poseEnd),\(start),\(end),\(decision),\(scheduled),\(sound.io),\(lost),\(stage),\(codes),\(lines.count+1),\(trace),\(pads)")
             }
             d.points = tracks
             d.playing = kit.playing
@@ -180,7 +192,7 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             frames = 0; analyzed = 0; epoch = arrival
         }
         if t-lastUI > Tune.uiPeriod {
-            lastUI = t; d.stats = rates; d.counts = kit.counts; d.pads = kit.pads
+            lastUI = t; d.stats = "\(rates)  #\(lines.count)"; d.counts = kit.counts; d.pads = kit.pads
             d.flash = t-lastHit < 0.12 ? flash : []
             let display = d
             DispatchQueue.main.async { var next = display; next.log = self.view.log; self.view = next }

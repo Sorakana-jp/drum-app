@@ -15,4 +15,5 @@ signing/
 *.csr
 
 .serena/
+/logs/
 !AirDrums.xcodeproj/
