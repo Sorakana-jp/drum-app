@@ -1,5 +1,5 @@
 {
-  "project": "AirDrum",
+  "project": "AirDrums",
   "platform": "ios",
   "github": {
     "owner": "Sorakana-jp",
@@ -9,7 +9,7 @@
   "codemagic": {},
   "bitrise": {},
   "ios": {
-    "scheme": "AirDrum"
+    "scheme": "AirDrums", "configuration": "Release"
   },
   "flutter": {
     "watch": {}

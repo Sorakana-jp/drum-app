@@ -13,3 +13,6 @@ signing/
 *.key
 *.ipa
 *.csr
+
+.serena/
+!AirDrums.xcodeproj/
