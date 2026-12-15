@@ -12,3 +12,4 @@ signing/
 *.cer
 *.key
 *.ipa
+*.csr
