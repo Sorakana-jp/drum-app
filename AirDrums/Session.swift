@@ -101,7 +101,7 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             case .clear: self.lines.removeAll(keepingCapacity:true)
             case .save:
                 let url = FileManager.default.temporaryDirectory.appendingPathComponent("AirDrums-\(Int(Date().timeIntervalSince1970)).csv")
-                let header = "pts,arrival,posePTS,poseStart,poseEnd,trackStart,trackEnd,decision,scheduled,io,drops,stage,hits,row,hand0,hand1,foot,pads,kickDelta,kickLift,kickDrop,poseHands,shifts,kickSupport\n"
+                let header = "pts,arrival,posePTS,poseStart,poseEnd,trackStart,trackEnd,decision,scheduled,io,drops,stage,hits,row,hand0,hand1,foot,pads,kickDelta,kickLift,kickDrop,poseHands,shifts,kickSupport,audioTarget,outputLatency\n"
                 let data = self.lines
                 DispatchQueue.global().async {
                     do {
@@ -162,8 +162,8 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             }
             let hits = kit.process(tracks,t,kickDelta:tracker.kickDelta)
             let decision = now()
-            sound.play(hits)
-            let scheduled = hits.isEmpty ? "" : String(now())
+            let target = sound.play(hits)
+            let scheduled = target == nil ? "" : String(now())
             if !hits.isEmpty { lastHit = t; flash = hits.map { $0.1.rawValue } }
             let codes = hits.map { "\($0.0)-\($0.1.rawValue)" }.joined(separator:"|")
             if lines.count < 80000 {
@@ -179,7 +179,8 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 let pedal = "\(delta),\(kit.kick.lift),\(kit.kick.drop)"
                 let anchors = pose.points.prefix(2).map(xy).joined(separator:"|")
                 let shifts = tracker.offsets.map(xy).joined(separator:"|")
-                lines.append("\(t),\(arrival),\(pose.time),\(poseStart),\(poseEnd),\(start),\(end),\(decision),\(scheduled),\(sound.io),\(lost),\(stage),\(codes),\(lines.count+1),\(trace),\(pads),\(pedal),\(anchors),\(shifts),\(tracker.kickSupport)")
+                let audio = target.map { "\(AVAudioTime.seconds(forHostTime:$0.hostTime)),\(sound.outputLatency)" } ?? ","
+                lines.append("\(t),\(arrival),\(pose.time),\(poseStart),\(poseEnd),\(start),\(end),\(decision),\(scheduled),\(sound.io),\(lost),\(stage),\(codes),\(lines.count+1),\(trace),\(pads),\(pedal),\(anchors),\(shifts),\(tracker.kickSupport),\(audio)")
             }
             d.points = tracks
             d.playing = kit.playing

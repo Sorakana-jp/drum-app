@@ -9,6 +9,7 @@ final class Sound {
     private let session = AVAudioSession.sharedInstance()
     var route: String { session.currentRoute.outputs.first?.portName ?? "—" }
     var io: Double { session.ioBufferDuration }
+    var outputLatency: Double { session.outputLatency }
     func start() throws {
         try session.setCategory(.playback, mode:.default, options:[.mixWithOthers])
         try session.setPreferredIOBufferDuration(Tune.buffer)
@@ -31,13 +32,15 @@ final class Sound {
         nodes.forEach { $0.stop() }; engine.stop()
         try? session.setActive(false,options:.notifyOthersOnDeactivation)
     }
-    func play(_ hits: [(Int,Drum)]) {
-        guard engine.isRunning, !hits.isEmpty else { return }
-        let at = AVAudioTime(hostTime:mach_absolute_time()+AVAudioTime.hostTime(forSeconds:io+0.001))
+    func play(_ hits: [(Int,Drum)]) -> AVAudioTime? {
+        guard !hits.isEmpty, engine.isRunning else { return nil }
+        let lead = AVAudioTime.hostTime(forSeconds:Tune.audioLead(io))
+        let at = AVAudioTime(hostTime:mach_absolute_time()+lead)
         for (_,drum) in hits {
             nodes[cursor].scheduleBuffer(buffers[drum.rawValue],at:at,options:[],completionHandler:nil)
             cursor = (cursor+1)%nodes.count
         }
+        return at
     }
     private func make(_ drum: Drum,_ format: AVAudioFormat) -> AVAudioPCMBuffer {
         let n = AVAudioFrameCount(Tune.sampleRate * [0.35,0.17,0.48][drum.rawValue])

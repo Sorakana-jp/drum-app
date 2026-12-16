@@ -16,6 +16,8 @@
 Xcodeビルド時にmacOS上でTests/Checks.swiftを実行。姿勢待ちのリセット、同時発音、再打、戻るを検査。
 CSV時刻はホスト時計の秒。ptsは映像PTS、arrivalは受信、posePTSとposeStart/Endは直近の姿勢推論、
 trackStart/Endは局所追跡、decisionは判定完了、scheduledは予約呼び出し完了。ioは実バッファ秒、dropsは累積欠落数。
+発音予約時のaudioTargetは同じフレームの全音に指定した再生時刻、outputLatencyはOSが報告する出力遅延（秒）。
+予約の余裕はI/Oバッファの半分、最短2ms。音声予約がない行ではscheduled、audioTarget、outputLatencyは空欄。
 stageは0〜2が登録、3が演奏。hitsは追跡番号-楽器番号（0 SN、1 HH、2 KD）。手の番号はVisionの左右順、右足は2。
 最大8万解析フレーム。実音遅延は別端末の同期録音付き映像で評価する。内部時刻では測定できない。
 
@@ -23,7 +25,8 @@ stageは0〜2が登録、3が演奏。hitsは追跡番号-楽器番号（0 SN、
 横向き、音源比較、左足開閉と追加楽器は未検証または未実装。
 開発署名でも Release を明示。ios-build.yml は builder init の生成物。
 
-第2試作では演奏時に最大16ms先の打面通過を推定し、打面付近の減速・反転も判定する。
+通常は最大16ms先の打面通過を推定し、打面付近の減速・反転も判定する。
+同じ手でハイハットを繰り返すときは、振り上げ後に2フレーム続けて明確に下降した場合のみ最大32ms先まで予測する。CSVのleadがこの判定。
 画面の #番号 は直近のCSVのrow。hand0・hand1・footは x:y:楽器番号:判定理由（座標は画面比×10000）。
 missingは追跡欠落、-1は対象外。planeは打面通過予測、brakeは減速または反転、reboundは戻り待ち。
 padsは登録済みの中心座標。録画とログは再計測を挟まず同じ回のデータを使う。logs/ はGit対象外。

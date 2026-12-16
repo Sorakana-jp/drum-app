@@ -7,11 +7,16 @@ enum Tune {
     static let posePeriod = 0.09, uiPeriod = 0.045
     static let hitSpeed = 0.095, rise = 0.011, debounce = 0.075
     static let lead = 0.016, nearPad = 0.032, rebound = 0.60
+    static let hatRepeat = 0.45, hatLead = 0.032, hatFrame = 0.025
+    static let hatTravel = 0.014, hatStride = 0.012, hatAhead = 0.016
+    static let hatPriorSpeed = 0.18, hatSpeed = 0.25
     static let shortStroke = 0.78, peakAge = 0.10
     static let playingPeakAge = 0.14, hatBrakeFactor = 0.70
     static let correctionBand = 0.020...0.055, snareTravel = 0.0035, snareReach = 0.060
     static let liftSpeed = 0.19, liftAge = 0.26, recoveryGap = 0.24
     static let sampleRate = 48000.0, voices = 24, buffer = 0.003
+    // Leave room for all voices in a batch to receive the same host time.
+    static func audioLead(_ io: Double) -> Double { max(0.002,io*0.5) }
     static let targets = [4, 6, 4]
     static let snareSwing = 0.014, wristDrop = 0.015...0.090, wristGap = 0.16
     static let wristShift = 0.008, wristReach = 0.075
@@ -79,6 +84,7 @@ struct Stroke {
     var time = 0.0, fired = -10.0
     var top = 1.0, bottom = 0.0, fastest = 0.0
     var armed = true
+    var lastHitWasHat = false, priorHatSpeed = 0.0
     var origin = 0.0, peakTime = -10.0, lifted = -10.0
     var correctedWrist: Point?
     var priorWrist: Point?, priorExposure = -1.0
@@ -106,10 +112,12 @@ struct Stroke {
         reason = "init"
         let dt = t - time
         guard let old = last, dt > 0, dt < Tune.maxGap, old.distance(p) < 0.13 else {
+            priorHatSpeed = 0; lastHitWasHat = false
             top = p.y; bottom = p.y; origin = p.x; fastest = 0; armed = true; lifted = -10
             return nil
         }
         let v = (p.y - old.y) / dt
+        defer { priorHatSpeed = hat && dt <= Tune.hatFrame ? v : 0 }
         if v < -Tune.liftSpeed { lifted = t }
         bottom = max(bottom,p.y)
         if !armed {
@@ -137,6 +145,7 @@ struct Stroke {
             let returned = wristReturn && abs(wrist.y-pad.y) < Tune.snareReach
                 && abs(p.y-pad.y) < Tune.wristReach
             if partial || returned {
+                lastHitWasHat = false
                 fired = t; armed = false; bottom = p.y; reason = returned ? "return" : "wrist"
                 return p
             }
@@ -152,19 +161,25 @@ struct Stroke {
         guard t-fired >= Tune.debounce else { return nil }
         reason = "approach"
         if let pad {
-            // Predict at most one frame and never fire solely on elapsed time.
+            // Only extend the prediction for a repeated hat with two clear downward samples.
             let lead = min(rise, max(0,v)*Tune.lead)
             let crossing = old.y < pad.y && p.y+lead >= pad.y && v > Tune.hitSpeed
+            let early = hat && lastHitWasHat && t-fired < Tune.hatRepeat
+                && t-lifted < Tune.liftAge && dt <= Tune.hatFrame
+                && priorHatSpeed > Tune.hatPriorSpeed && v > Tune.hatSpeed
+                && drop >= Tune.hatTravel && abs(p.x-old.x) <= Tune.hatStride
+                && p.y < pad.y && pad.y-p.y <= min(Tune.hatAhead,v*Tune.hatLead)
             // Keep the narrow band for small movements.
             let tolerance = hat && drop >= Tune.hatSwing ? Tune.hatRange : Tune.nearPad
             let shortSnare = !hat && tip.y < pad.y && t-lifted < Tune.liftAge && drop >= Tune.snareSwing
             let near = abs(tip.y-pad.y) <= (shortSnare ? Tune.snareReach : tolerance)
-            guard crossing || (slowing && near) else { return nil }
-            reason = crossing ? "plane" : "brake"
+            guard crossing || (slowing && near) || early else { return nil }
+            reason = crossing ? "plane" : (slowing && near ? "brake" : "lead")
         } else {
             guard slowing else { return nil }
             reason = "register"
         }
+        lastHitWasHat = hat && pad != nil
         fired = t; armed = false; bottom = max(old.y,p.y)
         return v < 0 ? old : p
     }

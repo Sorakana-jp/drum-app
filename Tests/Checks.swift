@@ -25,6 +25,9 @@ import Foundation
         }
         checkStillFoot(kit,foot)
         checkHat(kit)
+        checkHatTiming()
+        precondition(Tune.audioLead(0.003) == 0.002)
+        precondition(Tune.audioLead(0.010) == 0.005)
         checkFastKick()
         checkPedalPair()
         checkShallowKick()
@@ -190,6 +193,29 @@ import Foundation
             let hit = s.step(tip,23.06,pad,Tune.rise)
             precondition((hit != nil) == lifted, "Wrist confirmation requires a lift")
             precondition(s.step(tip,23.08,pad,Tune.rise) == nil)
+        }
+    }
+    static func checkHatTiming() {
+        let pad = Point(x:0.4,y:0.5)
+        let rise = Tune.rise*0.75*Tune.shortStroke
+        // The same approach must wait for the plane on a first hit, after
+        // a gap, or when the previous frame showed no downward motion.
+        for mode in ["repeat","first","pause","stationary","sideways","gap"] {
+            var stroke = Stroke()
+            func sample(_ y: Double, _ t: Double, x: Double = 0.4) -> Bool {
+                stroke.step(Point(x:x,y:y),t,pad,rise,hat:true) != nil
+            }
+            if mode != "first" {
+                precondition(!sample(0.47,1))
+                precondition(sample(0.50,1.02))
+            }
+            let start = mode == "pause" ? 1.6 : 1.10
+            precondition(!sample(0.468,start))
+            precondition(!sample(mode == "stationary" ? 0.468 : 0.475,start+0.02))
+            let at = start + (mode == "gap" ? 0.055 : 0.04)
+            let predicted = sample(0.489,at,x:mode == "sideways" ? 0.43 : 0.4)
+            precondition(predicted == (mode == "repeat"))
+            precondition(sample(0.50,at+0.02) != predicted, "One hit per descent")
         }
     }
     static func checkHat(_ original: Kit) {
