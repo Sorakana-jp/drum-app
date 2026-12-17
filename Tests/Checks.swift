@@ -26,6 +26,10 @@ import Foundation
         checkStillFoot(kit,foot)
         checkHat(kit)
         checkHatTiming()
+        checkShortHat()
+        checkSnareTiming()
+        precondition(Tune.audioLead(0.002) == 0.0015)
+        precondition(Tune.audioLead(0) == 0.002)
         precondition(Tune.audioLead(0.003) == 0.002)
         precondition(Tune.audioLead(0.010) == 0.005)
         checkFastKick()
@@ -193,6 +197,46 @@ import Foundation
             let hit = s.step(tip,23.06,pad,Tune.rise)
             precondition((hit != nil) == lifted, "Wrist confirmation requires a lift")
             precondition(s.step(tip,23.08,pad,Tune.rise) == nil)
+        }
+    }
+    static func checkShortHat() {
+        let pad = Point(x:0.32,y:0.46)
+        let rise = Tune.rise*0.75*Tune.shortStroke
+        for mode in ["tap","wrist","shiftOnly","stale","noLift","wrongPad"] {
+            var s = Stroke()
+            func sample(_ y: Double, _ t: Double) -> Bool {
+                s.step(Point(x:pad.x,y:y),t,pad,rise,hat:true) != nil
+            }
+            precondition(!sample(0.43,1))
+            let first = s.step(pad,1.02,pad,rise,hat:mode != "wrongPad")
+            precondition(first != nil)
+            let high = mode == "noLift" ? 0.451 : 0.438
+            precondition(!sample(high,1.10))
+            s.translate(Point(x:0,y:0),wrist:Point(x:pad.x,y:high),exposure:1.12)
+            precondition(!sample(high,1.16))
+            let dy = mode == "shiftOnly" ? 0.0 : (mode == "tap" ? 0.003 : 0.0016)
+            precondition(!sample(high+dy,1.18))
+            let shift = mode == "tap" ? 0.0 : 0.004
+            s.translate(Point(x:0,y:shift),wrist:Point(x:pad.x,y:high+0.014),
+                        exposure:mode == "stale" ? 1.12 : 1.19)
+            let end = high+dy+shift
+            precondition(sample(end,1.20) == (mode == "tap" || mode == "wrist"))
+            precondition(!sample(end,1.22))
+        }
+    }
+    static func checkSnareTiming() {
+        let pad = Point(x:0.32,y:0.58)
+        for fast in [true,false] {
+            var s = Stroke()
+            func sample(_ y: Double, _ t: Double) -> Bool {
+                s.step(Point(x:pad.x,y:y),t,pad,Tune.rise) != nil
+            }
+            precondition(!sample(0.53,1))
+            precondition(sample(0.58,1.02))
+            precondition(!sample(0.53,1.10))
+            precondition(!sample(fast ? 0.546 : 0.534,1.12))
+            precondition(sample(0.562,1.14) == fast)
+            precondition(sample(0.58,1.16) != fast)
         }
     }
     static func checkHatTiming() {

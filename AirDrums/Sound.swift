@@ -12,7 +12,11 @@ final class Sound {
     var outputLatency: Double { session.outputLatency }
     func start() throws {
         try session.setCategory(.playback, mode:.default, options:[.mixWithOthers])
-        try session.setPreferredIOBufferDuration(Tune.buffer)
+        do {
+            try session.setPreferredIOBufferDuration(Tune.buffer)
+        } catch {
+            try session.setPreferredIOBufferDuration(Tune.fallbackBuffer)
+        }
         try session.setActive(true)
         if nodes.isEmpty {
             let format = AVAudioFormat(standardFormatWithSampleRate:Tune.sampleRate,channels:1)!
