@@ -91,6 +91,7 @@ struct Screen: View {
                 }
             }.buttonStyle(.borderedProminent).controlSize(.large)
             HStack {
+                if let title = d.rateButton { Button(title) { model.action(.rate) } }
                 Button("ログ作成") { model.action(.save) }
                 if let log = d.log { ShareLink(item:log) { Text("CSVを共有") } }
             }.font(.footnote).padding(.vertical,4)

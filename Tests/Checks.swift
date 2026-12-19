@@ -28,6 +28,7 @@ import Foundation
         checkHatTiming()
         checkShortHat()
         checkSnareTiming()
+        checkSnareSettling()
         precondition(Tune.audioLead(0.002) == 0.0015)
         precondition(Tune.audioLead(0) == 0.002)
         precondition(Tune.audioLead(0.003) == 0.002)
@@ -35,6 +36,7 @@ import Foundation
         checkFastKick()
         checkPedalPair()
         checkShallowKick()
+        checkCaptureIntervals(kit)
         checkLateBrake()
         checkWristReturn()
         checkHands(kit)
@@ -68,6 +70,46 @@ import Foundation
         precondition(kit.process([seat,seat,nil],11.05).count == 1)
         precondition(kit.counts == [2,0,0])
         print("AirDrums checks passed")
+    }
+    static func checkCaptureIntervals(_ original: Kit) {
+        let short = 1.0/120, normal = 1.0/60
+        precondition(PedalInterval.action(short,fast:true) == .wait)
+        precondition(PedalInterval.action(short,fast:false) == .measure)
+        precondition(PedalInterval.action(normal,fast:true) == .measure)
+        precondition(PedalInterval.action(3*short,fast:true) == .measure)
+        precondition(PedalInterval.action(Tune.maxGap,fast:true) == .reset)
+        precondition(PedalInterval.action(0,fast:true) == .reset)
+        for fast in [false,true] {
+            var kit = original
+            kit.reset(false)
+            let foot = kit.pads[2]
+            let up = kit.pads.prefix(2).map { Point(x:$0.x,y:$0.y-0.025) }
+            let tick = fast ? short : normal
+            let strideCount = fast ? 2 : 1
+            for base in [20.0,20.15] {
+                let travel = [0.0,-0.003,-0.003,0.002,0.003]
+                var anchor = base
+                for j in 0...(4*strideCount) {
+                    let t = base+Double(j)*tick
+                    let wait = j > 0 && PedalInterval.action(t-anchor,fast:fast) == .wait
+                    if !wait { anchor = t }
+                    let delta: Double? = wait ? nil : travel[j/strideCount]
+                    let final = j == 4*strideCount
+                    let tracks = final ? kit.pads : [up[0],up[1],foot]
+                    let hits = kit.process(tracks,t,kickDelta:delta,pedalWaiting:wait)
+                    precondition(hits.count == (final ? 3 : 0))
+                    if wait { precondition(!kit.kick.held && kit.kick.last == anchor) }
+                }
+            }
+            precondition(kit.counts == [2,2,2])
+        }
+        // Both hands still fire on an intervening frame, independently of the pedal.
+        var kit = original
+        kit.reset(false)
+        let handsUp = kit.pads.map { Point(x:$0.x,y:$0.y-0.025) }
+        precondition(kit.process(handsUp,30).isEmpty)
+        precondition(kit.process(kit.pads,30+short,pedalWaiting:true).count == 2)
+        precondition(kit.counts == [1,1,0])
     }
     static func checkStillFoot(_ original: Kit,_ foot: Point) {
         var kit = original
@@ -223,6 +265,35 @@ import Foundation
             precondition(sample(end,1.20) == (mode == "tap" || mode == "wrist"))
             precondition(!sample(end,1.22))
         }
+    }
+    static func checkSnareSettling() {
+        let pad = Point(x:0.32,y:0.59)
+        let rise = Tune.rise*1.25*Tune.shortStroke
+        var hand = Stroke()
+        func hit(_ y: Double, _ t: Double) -> Bool {
+            hand.step(Point(x:pad.x,y:y),t,pad,rise) != nil
+        }
+        precondition(!hit(0.54,1))
+        precondition(hit(0.59,1.02))
+        precondition(!hit(0.55,1.10))
+        // The same gentle descent is legitimate on the other hand.
+        var other = Stroke()
+        _ = other.step(Point(x:pad.x,y:0.55),1.10,pad,rise)
+        let drift = [0.554,0.558,0.562,0.566,0.566]
+        for (i,y) in drift.enumerated() {
+            let t = 1.12+Double(i)*0.02
+            precondition(!hit(y,t), "Resting hand retriggered the snare")
+            let second = other.step(Point(x:pad.x,y:y),t,pad,rise)
+            precondition((second != nil) == (i == drift.count-1))
+        }
+        precondition(hand.reason == "settle")
+        precondition(hit(0.59,1.22), "Fast follow-up was blocked")
+        precondition(!hit(0.56,1.30))
+        for i in 1...14 { precondition(!hit(0.56,1.30+Double(i)*0.05)) }
+        precondition(!hit(0.564,2.02))
+        precondition(!hit(0.568,2.04))
+        precondition(!hit(0.572,2.06))
+        precondition(hit(0.572,2.08), "Soft playing did not resume")
     }
     static func checkSnareTiming() {
         let pad = Point(x:0.32,y:0.58)

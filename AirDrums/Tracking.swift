@@ -48,7 +48,7 @@ struct Pose {
 
 // Sample across the instep and toe. Compare old and new at the SAME image
 // coordinates, even when the latest ankle estimate moves the search area.
-private enum FootColumns {
+private struct FootColumns {
     static let halfCount = 7, minimumGain = 20, travelCost = 2
     static let above = 0.05, below = 0.07, search = 0.022
     static let spacing = 0.0055, sampleStep = 0.0026
@@ -57,39 +57,53 @@ private enum FootColumns {
         func sum(_ i: Int) -> Int { Int(p[i-1])+Int(p[i])+Int(p[i+1]) }
         return (sum(k-stride)+2*sum(k)+sum(k+stride))/12
     }
-    static func measure(_ a: UnsafePointer<UInt8>, _ b: UnsafePointer<UInt8>,
-                        _ sa: Int, _ sb: Int, _ w: Int, _ h: Int, _ center: Point) -> (Double,Int) {
+    // Retain only sampled luma across a short interval, never another camera buffer.
+    let time: Double
+    private let first: Int, step: Int, end: Int, h: Int
+    private var columns = [Int](), samples = [Int]()
+    init(_ a: UnsafePointer<UInt8>, _ sa: Int, _ w: Int, _ h: Int, _ center: Point, at time: Double) {
+        self.time = time; self.h = h
         let height = Double(h)
         let x = Int((1-center.x)*Double(w)), y = Int(center.y*height)
-        let step = max(1,Int((height*sampleStep).rounded()))
-        let pitch = max(1,Int((height*spacing).rounded()))
-        let first = max(1,y-Int(above*height)), end = min(h-1,y+Int(below*height))
-        let limit = max(1,Int((search*height).rounded()))
-        guard end-first >= 12*step else { return (0,0) }
-        var votes = [Int]()
-        var old = [Int](), still = [Int]()
-        var column = [Int](repeating:0,count:h)
-        for i in -halfCount...halfCount {
+        step = max(1,Int((height*Self.sampleStep).rounded()))
+        let pitch = max(1,Int((height*Self.spacing).rounded()))
+        first = max(1,y-Int(Self.above*height)); end = min(h-1,y+Int(Self.below*height))
+        guard end-first >= 12*step else { return }
+        columns.reserveCapacity(2*Self.halfCount+1)
+        samples.reserveCapacity((2*Self.halfCount+1)*((end-first+step-1)/step))
+        for i in -Self.halfCount...Self.halfCount {
             let u = x+i*pitch
             guard u > 0 && u+1 < w else { continue }
-            old.removeAll(keepingCapacity:true); still.removeAll(keepingCapacity:true)
+            columns.append(u)
+            for row in stride(from:first,to:end,by:step) {
+                samples.append(Self.luma(a,row*sa+u,sa))
+            }
+        }
+    }
+    func measure(_ b: UnsafePointer<UInt8>, _ sb: Int) -> (Double,Int) {
+        let height = Double(h)
+        let limit = max(1,Int((Self.search*height).rounded()))
+        var votes = [Int](), still = [Int]()
+        var column = [Int](repeating:0,count:h)
+        let count = (end-first+step-1)/step
+        for (i,u) in columns.enumerated() {
+            let base = i*count
+            still.removeAll(keepingCapacity:true)
             for row in max(1,first-limit)..<min(h-1,end+limit) {
                 let k = row*sb+u
-                column[row] = luma(b,k,sb)
+                column[row] = Self.luma(b,k,sb)
             }
-            for row in stride(from:first,to:end,by:step) {
-                let k = row*sa+u
-                let value = luma(a,k,sa)
-                old.append(value); still.append(abs(value-column[row]))
+            for j in 0..<count {
+                still.append(abs(samples[base+j]-column[first+j*step]))
             }
-            if still.reduce(0,+) < minimumGain { continue }
-            var best = minimumGain-1, shift = 0
+            if still.reduce(0,+) < Self.minimumGain { continue }
+            var best = Self.minimumGain-1, shift = 0
             for d in -limit...limit where d != 0 {
-                var gain = -abs(d)*travelCost
+                var gain = -abs(d)*Self.travelCost
                 // Only compare overlapping rows so leaving the frame earns no credit.
-                for j in old.indices {
+                for j in 0..<count {
                     let row = first+j*step+d
-                    if row > 0 && row < h-1 { gain += still[j]-abs(old[j]-column[row]) }
+                    if row > 0 && row < h-1 { gain += still[j]-abs(samples[base+j]-column[row]) }
                 }
                 if gain > best { best = gain; shift = d }
             }
@@ -104,15 +118,19 @@ struct Tracker {
     var points = [Point?](repeating:nil,count:4)
     private var hands = [HandHistory(),HandHistory()]
     private(set) var offsets = [Point(x:0,y:0),Point(x:0,y:0)]
-    // nil means re-acquisition. A Vision anchor correction is never pedal travel.
+    // nil means re-acquisition or an intervening frame. Anchor shifts never count as travel.
     private(set) var kickDelta: Double?
     private(set) var kickSupport = 0
+    private var pendingFoot: FootColumns?
+    var pedalWaiting: Bool { pendingFoot != nil }
     private var footCenter: Point?
     private var previous: CVPixelBuffer?
     private var timestamp = 0.0
     private var anchorTime = -1.0
     // The camera is upright and unmirrored. Screen coordinates are mirrored once.
-    mutating func move(_ frame: CVPixelBuffer, _ t: Double, _ pose: Pose) -> [Point?] {
+    mutating func move(_ frame: CVPixelBuffer, _ t: Double, _ pose: Pose, fast: Bool) -> [Point?] {
+        let reference = pendingFoot
+        pendingFoot = nil
         kickDelta = nil; kickSupport = 0
         offsets[0] = Point(x:0,y:0); offsets[1] = Point(x:0,y:0)
         defer { previous = frame; timestamp = t; anchorTime = pose.time }
@@ -147,7 +165,13 @@ struct Tracker {
                     center.y += (anchor.y-center.y)*0.25
                     footCenter = center
                 }
-                let (dy,count) = FootColumns.measure(a,b,sa,sb,w,h,center)
+                let source = reference ?? FootColumns(a,sa,w,h,center,at:timestamp)
+                switch PedalInterval.action(t-source.time,fast:fast) {
+                case .reset: points[i] = center; continue
+                case .wait: pendingFoot = source; continue
+                case .measure: break
+                }
+                let (dy,count) = source.measure(b,sb)
                 kickDelta = dy; kickSupport = count
                 // The display follows the foot; its gradual recentering is never pedal input.
                 let y = prior.y+dy+(center.y-prior.y)*0.04

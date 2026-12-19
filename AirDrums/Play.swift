@@ -2,6 +2,7 @@
 import Foundation
 
 enum Tune {
+    static let standardFPS: Int32 = 60, fastFPS: Int32 = 120
     static let hold = 3.0, poseLife = 0.55, maxGap = 0.12
     static let confidence: Float = 0.28
     static let posePeriod = 0.09, uiPeriod = 0.045
@@ -12,6 +13,8 @@ enum Tune {
     static let hatPriorSpeed = 0.18, hatSpeed = 0.25
     static let snareRepeat = 0.85, snareLead = 0.026, snareAhead = 0.021
     static let snarePriorSpeed = 0.40, snareSpeed = 0.60, snareLeadTravel = 0.028
+    // Vertical speed in image heights per second, time in seconds.
+    static let strongSnareSpeed = 0.55, snareSettleSpeed = 0.26, snareSettleTime = 0.70
     static let shortStroke = 0.78, peakAge = 0.10
     static let playingPeakAge = 0.14, hatBrakeFactor = 0.70
     static let correctionBand = 0.020...0.055, snareTravel = 0.0035, snareReach = 0.060
@@ -33,6 +36,18 @@ enum Tune {
     static let handSlack = 0.014, handGain = 0.65, handHistory = 0.25
     static let hatSlope = 0.17, hatRange = 0.060, hatSeparation = 0.065
     static let hatSwing = 0.018, hatReach = 0.145
+}
+
+// A single short interval may hide subpixel toe travel. Wait for another
+// exposure, without treating the intervening frame as a stationary pedal.
+enum PedalInterval {
+    case reset, wait, measure
+
+    static func action(_ elapsed: Double, fast: Bool) -> Self {
+        guard elapsed > 0 && elapsed < Tune.maxGap else { return .reset }
+        let midpoint = (1/Double(Tune.standardFPS) + 1/Double(Tune.fastFPS))/2
+        return fast && elapsed < midpoint ? .wait : .measure
+    }
 }
 
 enum Drum: Int, CaseIterable {
@@ -114,6 +129,7 @@ struct Stroke {
     var top = 1.0, bottom = 0.0, fastest = 0.0
     var armed = true
     var lastHitWasHat: Bool?, priorWasHat: Bool?
+    var strongSnare = false
     var priorSpeed = 0.0, tap = HatTap()
     var origin = 0.0, peakTime = -10.0, lifted = -10.0
     var correctedWrist: Point?
@@ -147,7 +163,7 @@ struct Stroke {
         reason = "init"
         let dt = t - time
         guard let old = last, dt > 0, dt < Tune.maxGap, old.distance(p) < 0.13 else {
-            priorSpeed = 0; lastHitWasHat = nil; tap = HatTap()
+            priorSpeed = 0; lastHitWasHat = nil; strongSnare = false; tap = HatTap()
             top = p.y; bottom = p.y; origin = p.x; fastest = 0; armed = true; lifted = -10
             return nil
         }
@@ -184,7 +200,7 @@ struct Stroke {
             let returned = wristReturn && abs(wrist.y-pad.y) < Tune.snareReach
                 && abs(p.y-pad.y) < Tune.wristReach
             if partial || returned {
-                lastHitWasHat = false
+                lastHitWasHat = false; strongSnare = false
                 fired = t; armed = false; bottom = p.y; reason = returned ? "return" : "wrist"
                 return p
             }
@@ -200,6 +216,12 @@ struct Stroke {
             tap.matches($0,tip:tip,time:t,sinceHit:t-fired,lift:bottom-top,drop:drop,speed:fastest)
         } ?? false)
         guard full || small else { return nil }
+        // A hand settling onto the knee can cross the snare twice. Keep the
+        // stroke armed so an accelerating follow-up can still fire immediately.
+        if !hat && pad != nil && strongSnare && t-fired < Tune.snareSettleTime
+            && fastest < Tune.snareSettleSpeed {
+            reason = "settle"; return nil
+        }
         reason = "debounce"
         guard t-fired >= Tune.debounce else { return nil }
         reason = "approach"
@@ -230,6 +252,7 @@ struct Stroke {
             reason = "register"
         }
         lastHitWasHat = hat && pad != nil
+        strongSnare = !hat && pad != nil && fastest >= Tune.strongSnareSpeed
         fired = t; armed = false; bottom = max(old.y,p.y)
         return v < 0 ? old : p
     }
@@ -301,7 +324,8 @@ struct Kit {
         samples = []; error = ""; counts = [0,0,0]
         strokes = Array(repeating: Stroke(), count: 3)
     }
-    mutating func process(_ tracks: [Point?], _ t: Double, kickDelta: Double? = nil) -> [(Int,Drum)] {
+    mutating func process(_ tracks: [Point?], _ t: Double, kickDelta: Double? = nil,
+                          pedalWaiting: Bool = false) -> [(Int,Drum)] {
         var hits: [(Int,Drum)] = []
         for i in 0..<3 {
             selected[i] = -1
@@ -325,6 +349,7 @@ struct Kit {
             let rise = Tune.rise * [1.25,0.75,0.6][target] * (playing ? Tune.shortStroke : 1)
             let hit: Point
             if foot {
+                if pedalWaiting { strokes[i].reason = "wait"; continue }
                 let triggered = kick.step(kickDelta,t)
                 strokes[i].reason = kick.reason
                 guard triggered else { continue }

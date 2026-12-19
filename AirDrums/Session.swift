@@ -9,6 +9,7 @@ struct Display {
     var counts = [0,0,0]
     var flash: [Int] = []
     var log: URL?
+    var rateButton: String?
 }
 
 final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
@@ -22,6 +23,10 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private var frames = 0, analyzed = 0, lost = 0, rates = "", flash: [Int] = []
     private var lines = [String](), poseStart = 0.0, poseEnd = 0.0
     private var started = 0.0, lastFrame = 0.0
+    private var standardFormat: AVCaptureDevice.Format?, fastFormat: AVCaptureDevice.Format?
+    private var fast = false, rateError = false, formatChanged = -1.0
+    private var restoreStandard = false
+    private var requestedFPS: Int32 { fast ? Tune.fastFPS : (standardFormat == nil ? 0 : Tune.standardFPS) }
     private func now() -> Double { CMClockGetTime(CMClockGetHostTimeClock()).seconds }
     private func show(_ d: Display) { DispatchQueue.main.async { self.view = d } }
     func start() {
@@ -31,6 +36,7 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 guard ok else { self.show(Display(title:"カメラを許可",detail:"設定 → AirDrums",failed:true)); return }
                 do {
                     if self.camera.inputs.isEmpty { try self.configure() }
+                    else if self.restoreStandard { try self.switchRate() }
                     try self.sound.start()
                     self.active = true; self.waitForSeat()
                     self.camera.startRunning()
@@ -48,6 +54,7 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             guard self.active, self.started == stamp else { return }
             if self.now()-self.lastFrame > 2 {
                 self.halt()
+                self.restoreStandard = self.fast
                 self.show(Display(title:"映像が停止",detail:"再起動してください",failed:true))
             } else { self.watch() }
         }
@@ -74,34 +81,64 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             c.videoOrientation = .portrait
             c.automaticallyAdjustsVideoMirroring = false; c.isVideoMirrored = false
         }
-        let formats = device.formats.filter { f in
-            let size = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
-            return size.width == 1280 && size.height == 720 &&
-                f.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= 60 && $0.maxFrameRate >= 60 }
+        func format(_ width: Int32, _ height: Int32, _ fps: Int32) -> AVCaptureDevice.Format? {
+            device.formats.first { f in
+                let size = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+                return size.width == width && size.height == height &&
+                    f.videoSupportedFrameRateRanges.contains {
+                        $0.minFrameRate <= Double(fps) && $0.maxFrameRate >= Double(fps)
+                    }
+            }
         }
-        if let format = formats.first {
-            try device.lockForConfiguration()
-            device.activeFormat = format
-            let duration = CMTime(value:1,timescale:60)
-            device.activeVideoMinFrameDuration = duration; device.activeVideoMaxFrameDuration = duration
-            device.unlockForConfiguration()
+        standardFormat = format(1280,720,Tune.standardFPS)
+        fastFormat = format(1280,720,Tune.fastFPS) ?? format(1920,1080,Tune.fastFPS)
+        if let standardFormat {
+            try setFormat(standardFormat,on:device,fps:Tune.standardFPS)
         } else { camera.sessionPreset = .hd1280x720 }
+    }
+    private func setFormat(_ format: AVCaptureDevice.Format, on device: AVCaptureDevice, fps: Int32) throws {
+        try device.lockForConfiguration()
+        defer { device.unlockForConfiguration() }
+        device.activeFormat = format
+        if #available(iOS 18.0,*), device.isAutoVideoFrameRateEnabled {
+            device.isAutoVideoFrameRateEnabled = false
+        }
+        let duration = CMTime(value:1,timescale:fps)
+        device.activeVideoMinFrameDuration = duration; device.activeVideoMaxFrameDuration = duration
+    }
+    private func switchRate() throws {
+        guard let input = camera.inputs.first as? AVCaptureDeviceInput,
+              let format = fast ? standardFormat : fastFormat else { throw CocoaError(.featureUnsupported) }
+        camera.beginConfiguration()
+        do {
+            defer { camera.commitConfiguration() }
+            try setFormat(format,on:input.device,fps:fast ? Tune.standardFPS : Tune.fastFPS)
+        }
+        fast.toggle()
+        rateError = false; restoreStandard = false
+        formatChanged = now(); epoch = formatChanged; lastFrame = formatChanged
+        frames = 0; analyzed = 0; rates = ""; lastPose = 0
+        kit = Kit()
     }
     private func waitForSeat() {
         gate = Gate(); ready = false; tracker = Tracker(); pose = Pose(time:-1)
         kit.reset(false); flash = []; lastUI = 0
     }
-    enum Action { case back, retry, all, clear, save }
+    enum Action { case back, retry, all, clear, save, rate }
     func action(_ a: Action) {
         queue.async {
             switch a {
             case .back: self.kit.reset(true)
             case .retry: self.kit.reset(self.kit.playing)
             case .all: self.kit = Kit()
+            case .rate:
+                guard self.active, self.kit.index == 0, self.kit.samples.isEmpty else { return }
+                do { try self.switchRate() }
+                catch { self.rateError = true; return }
             case .clear: self.lines.removeAll(keepingCapacity:true)
             case .save:
                 let url = FileManager.default.temporaryDirectory.appendingPathComponent("AirDrums-\(Int(Date().timeIntervalSince1970)).csv")
-                let header = "pts,arrival,posePTS,poseStart,poseEnd,trackStart,trackEnd,decision,scheduled,io,drops,stage,hits,row,hand0,hand1,foot,pads,kickDelta,kickLift,kickDrop,poseHands,shifts,kickSupport,audioTarget,outputLatency\n"
+                let header = "pts,arrival,posePTS,poseStart,poseEnd,trackStart,trackEnd,decision,scheduled,io,drops,stage,hits,row,hand0,hand1,foot,pads,kickDelta,kickLift,kickDrop,poseHands,shifts,kickSupport,audioTarget,outputLatency,requestedFPS,frameHeight,pedalWait\n"
                 let data = self.lines
                 DispatchQueue.global().async {
                     do {
@@ -123,6 +160,7 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         lastFrame = arrival
         let stamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let t = camera.synchronizationClock.map { CMSyncConvertTime(stamp,from:$0,to:CMClockGetHostTimeClock()).seconds } ?? stamp.seconds
+        guard t >= formatChanged else { return }
         frames += 1
         if !busy && t-lastPose >= Tune.posePeriod {
             busy = true; lastPose = t
@@ -132,6 +170,7 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 let end = self.now()
                 self.queue.async {
                     self.busy = false
+                    guard t >= self.formatChanged else { return }
                     // Keep tracking from the last valid anchors during a brief occlusion.
                     // The original pose timestamp still expires at Tune.poseLife.
                     if self.ready && result.points.isEmpty && t-self.pose.time < Tune.poseLife { return }
@@ -141,6 +180,7 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
         let fresh = t-pose.time < Tune.poseLife
         let seat = fresh ? pose.seat : nil
+        let refresh = t-lastUI > Tune.uiPeriod
         var d = Display()
         if !ready {
             let n = gate.update(seat,t)
@@ -153,14 +193,14 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             tracker = Tracker(); kit.strokes = Array(repeating:Stroke(),count:3)
         } else {
             let start = now()
-            let tracks = tracker.move(image,t,pose)
+            let tracks = tracker.move(image,t,pose,fast:fast)
             let end = now()
             analyzed += 1
             let stage = kit.index
             for i in 0..<2 {
                 kit.strokes[i].translate(tracker.offsets[i],wrist:pose.points[i],exposure:pose.time)
             }
-            let hits = kit.process(tracks,t,kickDelta:tracker.kickDelta)
+            let hits = kit.process(tracks,t,kickDelta:tracker.kickDelta,pedalWaiting:tracker.pedalWaiting)
             let decision = now()
             let target = sound.play(hits)
             let scheduled = target == nil ? "" : String(now())
@@ -180,13 +220,14 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 let anchors = pose.points.prefix(2).map(xy).joined(separator:"|")
                 let shifts = tracker.offsets.map(xy).joined(separator:"|")
                 let audio = target.map { "\(AVAudioTime.seconds(forHostTime:$0.hostTime)),\(sound.outputLatency)" } ?? ","
-                lines.append("\(t),\(arrival),\(pose.time),\(poseStart),\(poseEnd),\(start),\(end),\(decision),\(scheduled),\(sound.io),\(lost),\(stage),\(codes),\(lines.count+1),\(trace),\(pads),\(pedal),\(anchors),\(shifts),\(tracker.kickSupport),\(audio)")
+                let capture = "\(requestedFPS),\(CVPixelBufferGetHeightOfPlane(image,0)),\(tracker.pedalWaiting ? 1 : 0)"
+                lines.append("\(t),\(arrival),\(pose.time),\(poseStart),\(poseEnd),\(start),\(end),\(decision),\(scheduled),\(sound.io),\(lost),\(stage),\(codes),\(lines.count+1),\(trace),\(pads),\(pedal),\(anchors),\(shifts),\(tracker.kickSupport),\(audio),\(capture)")
             }
             d.points = tracks
             d.playing = kit.playing
             if kit.playing {
                 d.title = "演奏中"
-                d.detail = sound.route
+                if refresh { d.detail = sound.route }
             } else {
                 let i = kit.index
                 d.title = "\(Drum.allCases[i].name) \(kit.samples.count)/\(Tune.targets[i])"
@@ -199,8 +240,15 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             rates = "映像 \(Int(Double(frames)/span))  追跡 \(Int(Double(analyzed)/span)) fps  欠落 \(lost)"
             frames = 0; analyzed = 0; epoch = arrival
         }
-        if t-lastUI > Tune.uiPeriod {
+        if refresh {
             lastUI = t; d.stats = "\(rates)  #\(lines.count)"; d.counts = kit.counts; d.pads = kit.pads
+            if fast { d.stats = "120設定  " + d.stats }
+            if kit.index == 0 && kit.samples.isEmpty {
+                if standardFormat != nil && fastFormat != nil {
+                    d.rateButton = fast ? "60fpsに戻す" : "120fpsを試す"
+                    if rateError { d.detail = "映像の切替に失敗" }
+                } else { d.stats += "  120切替不可" }
+            }
             d.flash = t-lastHit < 0.12 ? flash : []
             let display = d
             DispatchQueue.main.async { var next = display; next.log = self.view.log; self.view = next }
