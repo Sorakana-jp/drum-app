@@ -118,7 +118,10 @@ import Foundation
         func up(_ p: Point) -> Point { Point(x:p.x,y:p.y-0.04) }
         var kit = Kit(expanded:true)
         kit.pads = [sn,hh,kd]
-        let crash = Point(x:0.19,y:0.35), ride = Point(x:0.68,y:0.475)
+        let crash = Point(x:0.38,y:0.35), ride = Point(x:0.68,y:0.475)
+        let side = Point(x:0.18,y:0.44)
+        let original = Cymbals(snare:sn,hat:hh,crash:side,ride:ride)
+        precondition(original.target(side) == .crash && original.target(hh) == nil)
         precondition(!kit.playing && kit.stage == 4)
         var t = 0.0
         for point in [crash,ride] {
@@ -131,11 +134,19 @@ import Foundation
         }
         precondition(kit.registeringToe && kit.stage == 6 && kit.visiblePads.count == 5)
         let floor = Array(repeating:30,count:30), lifted = Array(repeating:100,count:30)
-        for image in [floor,lifted,floor] {
+        for (step,image) in [floor,lifted,floor,lifted,floor].enumerated() {
             for j in 0..<32 {
-                let motion = image == lifted && j < 2 ? -0.003 : 0
+                let motion: Double = j < 2 && step > 0 ? (image == lifted ? -0.003 : 0.003) : 0
                 precondition(kit.process([nil,nil,kd],t,hatDelta:motion,toeImage:image).isEmpty)
                 t += 0.02
+            }
+            if step < 4 { precondition(!kit.playing) }
+            if step == 0 || step == 2 {
+                for _ in 0..<40 {
+                    _ = kit.process([nil,nil,kd],t,hatDelta:0,toeImage:floor)
+                    t += 0.02
+                }
+                precondition(kit.toe.phase == .lift)
             }
         }
         precondition(kit.playing && kit.stage == 3)
@@ -150,6 +161,12 @@ import Foundation
         precondition(chord.map { $0.1 } == [.snare,.hat,.kick] && !four.hatPedal.open)
         precondition(kit.cymbals?.target(crash) == .crash && kit.cymbals?.target(ride) == .ride)
         precondition(kit.cymbals?.target(sn) == nil && kit.cymbals?.target(up(hh)) == nil)
+        precondition(kit.cymbals?.target(hh) == nil)
+        var skim = Stroke()
+        for y in [0.355,0.37,0.37] {
+            let time = skim.time+0.02
+            precondition(skim.step(Point(x:0.38,y:y),time,crash,0.011,cymbal:true,overhead:true) == nil)
+        }
         let high = [up(crash),up(ride),kd]
         precondition(kit.process(high,1,kickDelta:0,hatDelta:0).isEmpty)
         precondition(kit.process(high,1.02,kickDelta:-0.003,hatDelta:-0.003).isEmpty)
@@ -192,6 +209,14 @@ import Foundation
         precondition(!pedal.open)
     }
     static func checkHandRecovery() {
+        for lift in [false,true] {
+            var registration = Stroke()
+            let trace = [lift ? 0.55 : 0.52,0.52,0.524,0.530,0.530]
+            for (i,y) in trace.enumerated() {
+                let hit = registration.step(Point(x:0.4,y:y),Double(i)/120,nil,Tune.rise*1.25)
+                precondition((hit != nil) == (lift && i == 4))
+            }
+        }
         let pad = Point(x:0.4,y:0.58)
         for expanded in [false,true] {
             var sn = Stroke()

@@ -250,9 +250,8 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 }
             } else if kit.registeringToe {
                 switch kit.toe.phase {
-                case .floor: d.title = "左足 閉 1/3"
-                case .lift: d.title = "左足 開 2/3"
-                case .lower: d.title = "左足 閉 3/3"
+                case .floor: d.title = "左足の準備"
+                case .lift, .lower: d.title = "左足 \(kit.toe.cycles)/2 完了"
                 case .ready: break
                 }
                 d.detail = kit.toe.hint.isEmpty ? kit.toe.instruction : kit.toe.hint
@@ -260,7 +259,7 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 let i = kit.index
                 d.title = "\(Drum.allCases[i].name) \(kit.samples.count)/\(Tune.targets[i])"
                 d.detail = kit.error.isEmpty ? ["左右交互に叩く","左側を右手で刻む","右つま先を踏み下ろす",
-                                                "左上の好きな位置で3打","右の好きな位置で3打"][i] : kit.error
+                                                "ハットの上か左で3打","右の好きな位置で3打"][i] : kit.error
             }
             if tracks.prefix(kit.expanded ? 4 : 3).contains(where:{ $0 == nil }) { d.detail = "手足の位置を確認" }
         }

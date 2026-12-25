@@ -175,7 +175,8 @@ struct Stroke {
         top += correction.y; bottom += correction.y; origin += correction.x
     }
     mutating func step(_ p: Point, _ t: Double, _ pad: Point?, _ rise: Double,
-                       hat: Bool = false, expanded: Bool = false, cymbal: Bool = false) -> Point? {
+                       hat: Bool = false, expanded: Bool = false, cymbal: Bool = false,
+                       overhead: Bool = false) -> Point? {
         defer {
             last = p; time = t; correctedWrist = nil; wristReturn = false; tap.wristY = nil
             snareLift.candidate = nil
@@ -222,6 +223,8 @@ struct Stroke {
         if v > fastest || t-peakTime > peakAge { fastest = v; peakTime = t }
         let tip = reversing ? old : p
         let drop = tip.y - top
+        // A hat rebound entering the lower edge of an overhead crash is not a strike.
+        if overhead, let pad, top >= pad.y { return nil }
         // A wrist correction can confirm an observed lift and partial descent, never fire alone.
         if snare, let pad, let wrist = correctedWrist, t-fired > Tune.recoveryGap,
            t-lifted < Tune.liftAge {
@@ -245,7 +248,11 @@ struct Stroke {
         let small = hat && lastHitWasHat == true && slowing && (pad.map {
             tap.matches($0,tip:tip,time:t,sinceHit:t-fired,lift:bottom-top,drop:drop,speed:fastest)
         } ?? false)
-        guard full || small else { return nil }
+        // At registration a wrist patch can stop while the fist still descends.
+        // Require a recent upswing and a distinct, braking downstroke.
+        let shortRegistration = snare && pad == nil && slowing && t-lifted < Tune.liftAge
+            && fastest >= Tune.snareSettleSpeed && drop >= 0.009
+        guard full || small || shortRegistration else { return nil }
         // A hand settling onto the knee can cross the snare twice. Keep the
         // stroke armed so an accelerating follow-up can still fire immediately.
         if snare && pad != nil && strongSnare && t-fired < Tune.snareSettleTime
@@ -437,13 +444,20 @@ struct Kit {
                 else if target == Drum.ride.rawValue { pad = extra?.ride }
                 else { pad = playing ? pads[target] : nil }
                 guard let point = strokes[i].step(p,t,pad,rise,hat:target == 1,
-                                                  expanded:expanded,cymbal:target >= 3) else { continue }
+                                                  expanded:expanded,cymbal:target >= 3,
+                                                  overhead:target == 3 && extra?.upperLimit != nil) else { continue }
                 hit = point
             }
             let drum = Drum.allCases[target]
             if playing { counts[target] += 1; hits.append((i,drum)); continue }
-            if index == 3 && hit.x > min(pads[0].x,pads[1].x)-0.10 {
-                error = "ハイハットより左へ"; continue
+            if index == 3 {
+                let above = Cymbals.above(hit,pads[0],pads[1])
+                guard above || hit.x <= min(pads[0].x,pads[1].x)-0.10 else {
+                    error = "ハットより上か左へ"; continue
+                }
+                if let first = samples.first, above != Cymbals.above(first,pads[0],pads[1]) {
+                    error = "同じ位置で叩いて"; continue
+                }
             }
             if index == 4 && hit.x < max(pads[0].x,pads[1].x)+0.10 {
                 error = "スネアとハットより右へ"; continue

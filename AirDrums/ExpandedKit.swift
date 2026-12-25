@@ -4,17 +4,24 @@ import Foundation
 struct Cymbals {
     let crash: Point, ride: Point
     let leftLimit: Double, rightLimit: Double
+    let upperLimit: Double?
+    static let clearance = 0.075
+    static func above(_ p: Point, _ snare: Point, _ hat: Point) -> Bool {
+        p.y <= min(snare.y,hat.y)-clearance && p.x <= max(snare.x,hat.x)+0.07
+    }
 
     init(snare: Point, hat: Point, crash: Point, ride: Point) {
         let left = min(snare.x,hat.x), right = max(snare.x,hat.x)
         self.crash = crash; self.ride = ride
+        upperLimit = Self.above(crash,snare,hat) ? crash.y+0.024 : nil
         // Reserve the middle for the existing two pads, including diagonal hat strokes.
         leftLimit = left - min(0.105,(left-crash.x)*0.55)
         rightLimit = right + min(0.14,(ride.x-right)*0.55)
     }
 
     func target(_ p: Point) -> Drum? {
-        if p.x < leftLimit && abs(p.x-crash.x) <= 0.105
+        let inCrashLane = upperLimit.map { p.y <= $0 } ?? (p.x < leftLimit)
+        if inCrashLane && abs(p.x-crash.x) <= 0.105
             && (-0.13...0.075).contains(p.y-crash.y) { return .crash }
         if p.x > rightLimit && abs(p.x-ride.x) <= 0.125
             && (-0.13...0.085).contains(p.y-ride.y) { return .ride }
@@ -100,6 +107,8 @@ struct HatPedal {
 struct ToeCalibration {
     enum Phase { case floor, lift, lower, ready }
     private(set) var phase = Phase.floor
+    private(set) var cycles = 0
+    private var movingFrames = 0, lastMotion = -1.0
     private var floor: [Int] = [], lifted: [Int] = [], previous: [Int] = []
     private var stableSince = -1.0, last = -1.0, travel = 0.0
     private static let hold = 0.4, contrast = 16, minimumSamples = 12
@@ -128,7 +137,17 @@ struct ToeCalibration {
         guard !image.isEmpty, phase != .ready else {
             stableSince = -1; hint = "左足を画面内へ"; return
         }
-        if phase == .lift, let delta { travel = max(0,travel-delta) }
+        if time-last >= Tune.maxGap { travel = 0; movingFrames = 0 }
+        if phase != .floor, let delta, delta != 0 {
+            let motion = phase == .lift ? -delta : delta
+            if time-lastMotion > Tune.kickWindow && travel < Tune.kickLift {
+                travel = 0; movingFrames = 0
+            }
+            lastMotion = time
+            travel = max(0,travel+motion)
+            if motion > 0 { movingFrames += 1 }
+            if travel == 0 { movingFrames = 0 }
+        }
         defer { previous = image; last = time }
         if previous.count != image.count || time-last >= Tune.maxGap || abs(delta ?? 0) > 0.001 {
             stableSince = time; hint = ""; return
@@ -142,13 +161,19 @@ struct ToeCalibration {
         case .floor:
             floor = image; phase = .lift
         case .lift:
-            guard travel >= HatPedal.closeTravel else { hint = "左つま先をもう少し上へ"; return }
-            lifted = image
+            guard travel >= Tune.kickLift && movingFrames >= 2 else {
+                if travel > 0 { hint = "もう一度ゆっくり上げて" }
+                return
+            }
+            if cycles == 0 { lifted = image }
             guard position(image) == true else { hint = "足と床の明暗差を確認"; return }
+            travel = 0; movingFrames = 0
             phase = .lower
         case .lower:
+            guard travel >= HatPedal.closeTravel && movingFrames >= 2 else { return }
             guard position(image) == false else { hint = "左足を元の位置に戻して"; return }
-            phase = .ready
+            travel = 0; movingFrames = 0; cycles += 1
+            phase = cycles == 2 ? .ready : .lift
         case .ready: break
         }
     }
