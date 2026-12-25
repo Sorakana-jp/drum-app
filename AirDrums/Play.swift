@@ -24,7 +24,7 @@ enum Tune {
     static func audioLead(_ io: Double) -> Double {
         io > 0 && io <= buffer ? 0.0015 : max(0.002,io*0.5)
     }
-    static let targets = [4, 6, 4]
+    static let targets = [4, 6, 4, 3, 3]
     static let snareSwing = 0.014, wristDrop = 0.015...0.090, wristGap = 0.16
     static let wristShift = 0.008, wristReach = 0.075
     static let hatSideRatio = 2.5, hatRebound = 0.010
@@ -346,6 +346,9 @@ struct KickCycle {
 struct Kit {
     let expanded: Bool
     var hatPedal = HatPedal()
+    var toe = ToeCalibration()
+    var toeCenter: Point?
+    private(set) var toeMatch: Bool?
     var kick = KickCycle()
     var pads: [Point] = []
     var strokes = Array(repeating: Stroke(), count: 3)
@@ -356,27 +359,41 @@ struct Kit {
         counts = Array(repeating:0,count:expanded ? 5 : 3)
     }
     var index: Int { pads.count }
-    var playing: Bool { index == 3 }
+    var playing: Bool { expanded ? index == 5 && toe.phase == .ready : index == 3 }
+    var registeringToe: Bool { expanded && index == 5 && !playing }
+    var stage: Int { playing ? 3 : (index >= 3 ? index+1 : index) }
     var cymbals: Cymbals? {
-        expanded && playing ? Cymbals(snare:pads[0],hat:pads[1]) : nil
+        expanded && playing ? Cymbals(snare:pads[0],hat:pads[1],crash:pads[3],ride:pads[4]) : nil
     }
-    var visiblePads: [Point] {
-        guard let cymbals else { return pads }
-        return pads + [cymbals.crash,cymbals.ride]
-    }
+    var visiblePads: [Point] { pads }
     var error = ""
     var selected = [-1,-1,-1]
     mutating func reset(_ back: Bool) {
         kick = KickCycle(); hatPedal = HatPedal()
-        if back && !pads.isEmpty { pads.removeLast() }
+        if back && !pads.isEmpty && !(expanded && playing) { pads.removeLast() }
+        if back || !playing { toe = ToeCalibration(); toeCenter = nil }
         samples = []; error = ""; counts = Array(repeating:0,count:expanded ? 5 : 3)
         strokes = Array(repeating: Stroke(), count: 3)
     }
     mutating func process(_ tracks: [Point?], _ t: Double, kickDelta: Double? = nil,
                           pedalWaiting: Bool = false, hatDelta: Double? = nil,
-                          hatWaiting: Bool = false) -> [(Int,Drum)] {
+                          hatWaiting: Bool = false, toeImage: [Int] = []) -> [(Int,Drum)] {
+        toeMatch = nil
+        if registeringToe {
+            selected = [-1,-1,-1]
+            toe.register(toeImage,delta:hatDelta,time:t)
+            if playing {
+                kick = KickCycle(); hatPedal = HatPedal()
+                strokes = Array(repeating:Stroke(),count:3)
+            }
+            return []
+        }
         // The pedal is sampled before either hand, even when all four limbs move.
-        if expanded && playing && !hatWaiting { hatPedal.step(hatDelta,t) }
+        if expanded && playing {
+            if !hatWaiting { hatPedal.step(hatDelta,t) }
+            toeMatch = toe.position(toeImage)
+            if let raised = toeMatch { hatPedal.align(raised,at:t) }
+        }
         let extra = cymbals
         var hits: [(Int,Drum)] = []
         for i in 0..<3 {
@@ -425,6 +442,12 @@ struct Kit {
             }
             let drum = Drum.allCases[target]
             if playing { counts[target] += 1; hits.append((i,drum)); continue }
+            if index == 3 && hit.x > min(pads[0].x,pads[1].x)-0.10 {
+                error = "ハイハットより左へ"; continue
+            }
+            if index == 4 && hit.x < max(pads[0].x,pads[1].x)+0.10 {
+                error = "スネアとハットより右へ"; continue
+            }
             if expanded && index < 2 && !(0.21...0.72).contains(hit.x) {
                 error = "左右にシンバルの空間を残して"; continue
             }

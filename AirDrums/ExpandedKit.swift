@@ -5,10 +5,9 @@ struct Cymbals {
     let crash: Point, ride: Point
     let leftLimit: Double, rightLimit: Double
 
-    init(snare: Point, hat: Point) {
+    init(snare: Point, hat: Point, crash: Point, ride: Point) {
         let left = min(snare.x,hat.x), right = max(snare.x,hat.x)
-        crash = Point(x:max(0.105,left-0.19),y:max(0.16,hat.y-0.09))
-        ride = Point(x:min(0.87,max(0.68,right+0.25)),y:min(hat.y+0.035,snare.y-0.05))
+        self.crash = crash; self.ride = ride
         // Reserve the middle for the existing two pads, including diagonal hat strokes.
         leftLimit = left - min(0.105,(left-crash.x)*0.55)
         rightLimit = right + min(0.14,(ride.x-right)*0.55)
@@ -64,6 +63,12 @@ struct HatPedal {
     // Four pixels at 720p can be the entire measured return of a light lift.
     static let maxLift = 0.022, closeTravel = 0.003, closeFraction = 0.45
 
+    mutating func align(_ raised: Bool, at time: Double) {
+        guard open != raised else { return }
+        self = HatPedal()
+        open = raised; last = time
+    }
+
     mutating func step(_ delta: Double?, _ t: Double) {
         let dt = t-last
         defer { last = t }
@@ -86,6 +91,65 @@ struct HatPedal {
             }
             down = max(0,down+dy)
             if down >= max(Self.closeTravel,lift*Self.closeFraction) { self = HatPedal() }
+        }
+    }
+}
+
+// Compare the same image locations at rest and raised. The two references
+// let us recover a sustained position even if the motion itself was missed.
+struct ToeCalibration {
+    enum Phase { case floor, lift, lower, ready }
+    private(set) var phase = Phase.floor
+    private var floor: [Int] = [], lifted: [Int] = [], previous: [Int] = []
+    private var stableSince = -1.0, last = -1.0, travel = 0.0
+    private static let hold = 0.4, contrast = 16, minimumSamples = 12
+    var hint = ""
+    var instruction: String {
+        switch phase {
+        case .floor: return "左足を床につけて静止"
+        case .lift: return "左つま先を上げて静止"
+        case .lower: return "左つま先を下ろして静止"
+        case .ready: return ""
+        }
+    }
+    func position(_ image: [Int]) -> Bool? {
+        guard image.count == floor.count, lifted.count == floor.count else { return nil }
+        var difference = 0, total = 0, count = 0
+        for i in floor.indices {
+            let span = abs(lifted[i]-floor[i])
+            guard span >= Self.contrast else { continue }
+            difference += abs(image[i]-floor[i])-abs(image[i]-lifted[i])
+            total += span; count += 1
+        }
+        guard count >= Self.minimumSamples, abs(difference)*4 > total else { return nil }
+        return difference > 0
+    }
+    mutating func register(_ image: [Int], delta: Double?, time: Double) {
+        guard !image.isEmpty, phase != .ready else {
+            stableSince = -1; hint = "左足を画面内へ"; return
+        }
+        if phase == .lift, let delta { travel = max(0,travel-delta) }
+        defer { previous = image; last = time }
+        if previous.count != image.count || time-last >= Tune.maxGap || abs(delta ?? 0) > 0.001 {
+            stableSince = time; hint = ""; return
+        }
+        var change = 0
+        for i in image.indices { change += abs(image[i]-previous[i]) }
+        if stableSince < 0 || change > image.count*4 { stableSince = time; return }
+        guard time-stableSince >= Self.hold else { return }
+        stableSince = time; hint = ""
+        switch phase {
+        case .floor:
+            floor = image; phase = .lift
+        case .lift:
+            guard travel >= HatPedal.closeTravel else { hint = "左つま先をもう少し上へ"; return }
+            lifted = image
+            guard position(image) == true else { hint = "足と床の明暗差を確認"; return }
+            phase = .lower
+        case .lower:
+            guard position(image) == false else { hint = "左足を元の位置に戻して"; return }
+            phase = .ready
+        case .ready: break
         }
     }
 }

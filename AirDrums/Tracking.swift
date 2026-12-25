@@ -49,6 +49,24 @@ struct Pose {
 // Sample across the instep and toe. Compare old and new at the SAME image
 // coordinates, even when the latest ankle estimate moves the search area.
 private struct FootColumns {
+    // Fixed 21 x 61 grid around the left toe. Do not recenter it on a lift.
+    static func toeImage(_ p: UnsafePointer<UInt8>, _ stride: Int, _ w: Int, _ h: Int,
+                         _ center: Point) -> [Int] {
+        let x = Int((1-center.x)*Double(w)), y = Int(center.y*Double(h))
+        let dx = max(1,Int((Double(h)*0.004).rounded()))
+        let dy = max(1,Int((Double(h)*0.002).rounded()))
+        var result = [Int]()
+        result.reserveCapacity(21*61)
+        for row in -25...35 {
+            let v = y+row*dy
+            guard v > 0 && v+1 < h else { continue }
+            for col in -10...10 {
+                let u = x+col*dx
+                if u > 0 && u+1 < w { result.append(luma(p,v*stride+u,stride)) }
+            }
+        }
+        return result
+    }
     static let halfCount = 7, minimumGain = 20, travelCost = 2
     static let above = 0.05, below = 0.07, search = 0.022
     static let spacing = 0.0055, sampleStep = 0.0026
@@ -124,6 +142,7 @@ struct Tracker {
     private var pendingFoot: FootColumns?
     var pedalWaiting: Bool { pendingFoot != nil }
     private(set) var hatDelta: Double?
+    private(set) var toeImage = [Int]()
     private(set) var hatSupport = 0
     private var pendingHat: FootColumns?
     var hatWaiting: Bool { pendingHat != nil }
@@ -133,7 +152,8 @@ struct Tracker {
     private var anchorTime = -1.0
     // The camera is upright and unmirrored. Screen coordinates are mirrored once.
     mutating func move(_ frame: CVPixelBuffer, _ t: Double, _ pose: Pose,
-                       fast: Bool, expanded: Bool) -> [Point?] {
+                       fast: Bool, expanded: Bool, toeCenter: Point?) -> [Point?] {
+        toeImage = []
         let right = pendingFoot, left = pendingHat
         pendingFoot = nil; pendingHat = nil
         kickDelta = nil; kickSupport = 0; hatDelta = nil; hatSupport = 0
@@ -158,6 +178,10 @@ struct Tracker {
         let sa = CVPixelBufferGetBytesPerRowOfPlane(old,0), sb = CVPixelBufferGetBytesPerRowOfPlane(frame,0)
         guard let a = CVPixelBufferGetBaseAddressOfPlane(old,0)?.assumingMemoryBound(to:UInt8.self),
               let b = CVPixelBufferGetBaseAddressOfPlane(frame,0)?.assumingMemoryBound(to:UInt8.self) else { return points }
+        if let center = toeCenter, abs(center.x-pose.points[3].x) < 0.08,
+           abs(center.y-pose.points[3].y) < 0.10 {
+            toeImage = FootColumns.toeImage(b,sb,w,h,center)
+        }
         for i in points.indices {
             let anchor = pose.points[i]
             if i == 2 || (expanded && i == 3) {

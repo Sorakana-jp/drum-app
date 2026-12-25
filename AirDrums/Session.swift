@@ -142,7 +142,7 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             case .clear: self.lines.removeAll(keepingCapacity:true)
             case .save:
                 let url = FileManager.default.temporaryDirectory.appendingPathComponent("AirDrums-\(Int(Date().timeIntervalSince1970)).csv")
-                let header = "pts,arrival,posePTS,poseStart,poseEnd,trackStart,trackEnd,decision,scheduled,io,drops,stage,hits,row,hand0,hand1,foot,pads,kickDelta,kickLift,kickDrop,poseHands,shifts,kickSupport,audioTarget,outputLatency,requestedFPS,frameHeight,pedalWait,expanded,leftFoot,hatDelta,hatSupport,hatWait,hatOpen\n"
+                let header = "pts,arrival,posePTS,poseStart,poseEnd,trackStart,trackEnd,decision,scheduled,io,drops,stage,hits,row,hand0,hand1,foot,pads,kickDelta,kickLift,kickDrop,poseHands,shifts,kickSupport,audioTarget,outputLatency,requestedFPS,frameHeight,pedalWait,expanded,leftFoot,hatDelta,hatSupport,hatWait,hatOpen,toePhase,toeMatch\n"
                 let data = self.lines
                 DispatchQueue.global().async {
                     do {
@@ -200,16 +200,18 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             kit.hatPedal = HatPedal()
         } else {
             let start = now()
-            let tracks = tracker.move(image,t,pose,fast:fast,expanded:kit.expanded && kit.playing)
+            if kit.registeringToe && kit.toeCenter == nil { kit.toeCenter = pose.points[3] }
+            let tracks = tracker.move(image,t,pose,fast:fast,expanded:kit.expanded && kit.index == 5,
+                                      toeCenter:kit.toeCenter)
             let end = now()
             analyzed += 1
-            let stage = kit.index
+            let stage = kit.stage
             for i in 0..<2 {
                 kit.strokes[i].translate(tracker.offsets[i],wrist:pose.points[i],exposure:pose.time,
                                          expanded:kit.expanded && kit.playing)
             }
             let hits = kit.process(tracks,t,kickDelta:tracker.kickDelta,pedalWaiting:tracker.pedalWaiting,
-                                   hatDelta:tracker.hatDelta,hatWaiting:tracker.hatWaiting)
+                                   hatDelta:tracker.hatDelta,hatWaiting:tracker.hatWaiting,toeImage:tracker.toeImage)
             let decision = now()
             let target = sound.play(hits,hatOpen:kit.hatPedal.open)
             let scheduled = target == nil ? "" : String(now())
@@ -232,7 +234,9 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 let capture = "\(requestedFPS),\(CVPixelBufferGetHeightOfPlane(image,0)),\(tracker.pedalWaiting ? 1 : 0)"
                 let left = tracks[3].map(xy) ?? "missing"
                 let travel = tracker.hatDelta.map { String($0) } ?? ""
-                let hats = "\(kit.expanded ? 1 : 0),\(left),\(travel),\(tracker.hatSupport),\(tracker.hatWaiting ? 1 : 0),\(kit.hatPedal.open ? 1 : 0)"
+                let phase = stage == 6 || (stage == 3 && kit.expanded) ? String(describing:kit.toe.phase) : ""
+                let match = kit.toeMatch.map { $0 ? "1" : "0" } ?? ""
+                let hats = "\(kit.expanded ? 1 : 0),\(left),\(travel),\(tracker.hatSupport),\(tracker.hatWaiting ? 1 : 0),\(kit.hatPedal.open ? 1 : 0),\(phase),\(match)"
                 lines.append("\(t),\(arrival),\(pose.time),\(poseStart),\(poseEnd),\(start),\(end),\(decision),\(scheduled),\(sound.io),\(lost),\(stage),\(codes),\(lines.count+1),\(trace),\(pads),\(pedal),\(anchors),\(shifts),\(tracker.kickSupport),\(audio),\(capture),\(hats)")
             }
             d.points = tracks
@@ -242,11 +246,21 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 if refresh {
                     let state = kit.hatPedal.open ? "HH 開" : "HH 閉"
                     d.detail = kit.expanded ? "\(state)   \(sound.route)" : sound.route
+                    if kit.expanded && tracker.toeImage.isEmpty { d.detail = "左足を登録位置へ" }
                 }
+            } else if kit.registeringToe {
+                switch kit.toe.phase {
+                case .floor: d.title = "左足 閉 1/3"
+                case .lift: d.title = "左足 開 2/3"
+                case .lower: d.title = "左足 閉 3/3"
+                case .ready: break
+                }
+                d.detail = kit.toe.hint.isEmpty ? kit.toe.instruction : kit.toe.hint
             } else {
                 let i = kit.index
                 d.title = "\(Drum.allCases[i].name) \(kit.samples.count)/\(Tune.targets[i])"
-                d.detail = kit.error.isEmpty ? ["左右交互に叩く","左側を右手で刻む","右つま先を踏み下ろす"][i] : kit.error
+                d.detail = kit.error.isEmpty ? ["左右交互に叩く","左側を右手で刻む","右つま先を踏み下ろす",
+                                                "左上の好きな位置で3打","右の好きな位置で3打"][i] : kit.error
             }
             if tracks.prefix(kit.expanded ? 4 : 3).contains(where:{ $0 == nil }) { d.detail = "手足の位置を確認" }
         }

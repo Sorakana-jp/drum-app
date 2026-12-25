@@ -118,9 +118,36 @@ import Foundation
         func up(_ p: Point) -> Point { Point(x:p.x,y:p.y-0.04) }
         var kit = Kit(expanded:true)
         kit.pads = [sn,hh,kd]
-        let pads = kit.visiblePads
-        precondition(kit.playing && pads.count == 5 && kit.index == 3)
-        let crash = pads[3], ride = pads[4]
+        let crash = Point(x:0.19,y:0.35), ride = Point(x:0.68,y:0.475)
+        precondition(!kit.playing && kit.stage == 4)
+        var t = 0.0
+        for point in [crash,ride] {
+            for _ in 0..<3 {
+                _ = kit.process([up(point),nil,kd],t)
+                _ = kit.process([point,nil,kd],t+0.02)
+                precondition(kit.process([point,nil,kd],t+0.04).count == 1)
+                t += 0.10
+            }
+        }
+        precondition(kit.registeringToe && kit.stage == 6 && kit.visiblePads.count == 5)
+        let floor = Array(repeating:30,count:30), lifted = Array(repeating:100,count:30)
+        for image in [floor,lifted,floor] {
+            for j in 0..<32 {
+                let motion = image == lifted && j < 2 ? -0.003 : 0
+                precondition(kit.process([nil,nil,kd],t,hatDelta:motion,toeImage:image).isEmpty)
+                t += 0.02
+            }
+        }
+        precondition(kit.playing && kit.stage == 3)
+        kit.reset(false)
+        var four = kit
+        let raised = [up(sn),up(hh),kd]
+        _ = four.process(raised,5,kickDelta:0,toeImage:lifted)
+        _ = four.process(raised,5.02,kickDelta:-0.003,toeImage:lifted)
+        _ = four.process(raised,5.04,kickDelta:-0.003,toeImage:lifted)
+        precondition(four.hatPedal.open)
+        let chord = four.process([sn,hh,kd],5.06,kickDelta:0.004,hatWaiting:true,toeImage:floor)
+        precondition(chord.map { $0.1 } == [.snare,.hat,.kick] && !four.hatPedal.open)
         precondition(kit.cymbals?.target(crash) == .crash && kit.cymbals?.target(ride) == .ride)
         precondition(kit.cymbals?.target(sn) == nil && kit.cymbals?.target(up(hh)) == nil)
         let high = [up(crash),up(ride),kd]
@@ -144,7 +171,9 @@ import Foundation
             precondition(kit.process([crash,ride,kd],1+2/fps).isEmpty)
         }
         kit.reset(true)
-        precondition(!kit.playing && kit.index == 2 && kit.visiblePads.count == 2)
+        precondition(kit.registeringToe)
+        kit.reset(true)
+        precondition(!kit.playing && kit.index == 4 && kit.visiblePads.count == 4)
         precondition(kit.expanded && kit.counts == [0,0,0,0,0])
 
         var pedal = HatPedal()
