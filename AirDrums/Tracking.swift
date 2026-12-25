@@ -123,15 +123,20 @@ struct Tracker {
     private(set) var kickSupport = 0
     private var pendingFoot: FootColumns?
     var pedalWaiting: Bool { pendingFoot != nil }
-    private var footCenter: Point?
+    private(set) var hatDelta: Double?
+    private(set) var hatSupport = 0
+    private var pendingHat: FootColumns?
+    var hatWaiting: Bool { pendingHat != nil }
+    private var footCenters: [Point?] = [nil,nil]
     private var previous: CVPixelBuffer?
     private var timestamp = 0.0
     private var anchorTime = -1.0
     // The camera is upright and unmirrored. Screen coordinates are mirrored once.
-    mutating func move(_ frame: CVPixelBuffer, _ t: Double, _ pose: Pose, fast: Bool) -> [Point?] {
-        let reference = pendingFoot
-        pendingFoot = nil
-        kickDelta = nil; kickSupport = 0
+    mutating func move(_ frame: CVPixelBuffer, _ t: Double, _ pose: Pose,
+                       fast: Bool, expanded: Bool) -> [Point?] {
+        let right = pendingFoot, left = pendingHat
+        pendingFoot = nil; pendingHat = nil
+        kickDelta = nil; kickSupport = 0; hatDelta = nil; hatSupport = 0
         offsets[0] = Point(x:0,y:0); offsets[1] = Point(x:0,y:0)
         defer { previous = frame; timestamp = t; anchorTime = pose.time }
         guard pose.points.count == 4, t-pose.time < Tune.poseLife else {
@@ -140,7 +145,7 @@ struct Tracker {
         guard let old = previous, t-timestamp < Tune.maxGap,
               CVPixelBufferGetWidthOfPlane(old,0) == CVPixelBufferGetWidthOfPlane(frame,0),
               CVPixelBufferGetHeightOfPlane(old,0) == CVPixelBufferGetHeightOfPlane(frame,0) else {
-            footCenter = pose.points[2]
+            footCenters = [pose.points[2],pose.points[3]]
             points = pose.points.map { Optional($0) }; return points
         }
         CVPixelBufferLockBaseAddress(old,.readOnly)
@@ -155,24 +160,29 @@ struct Tracker {
               let b = CVPixelBufferGetBaseAddressOfPlane(frame,0)?.assumingMemoryBound(to:UInt8.self) else { return points }
         for i in points.indices {
             let anchor = pose.points[i]
-            if i == 2 {
-                guard var center = footCenter, center.distance(anchor) < 0.09,
+            if i == 2 || (expanded && i == 3) {
+                let side = i-2
+                guard var center = footCenters[side], center.distance(anchor) < 0.09,
                       let prior = points[i] else {
-                    footCenter = anchor; points[i] = anchor; continue
+                    footCenters[side] = anchor; points[i] = anchor; continue
                 }
                 if pose.time != anchorTime {
                     center.x += (anchor.x-center.x)*0.25
                     center.y += (anchor.y-center.y)*0.25
-                    footCenter = center
+                    footCenters[side] = center
                 }
+                let reference = i == 2 ? right : left
                 let source = reference ?? FootColumns(a,sa,w,h,center,at:timestamp)
                 switch PedalInterval.action(t-source.time,fast:fast) {
                 case .reset: points[i] = center; continue
-                case .wait: pendingFoot = source; continue
+                case .wait:
+                    if i == 2 { pendingFoot = source } else { pendingHat = source }
+                    continue
                 case .measure: break
                 }
                 let (dy,count) = source.measure(b,sb)
-                kickDelta = dy; kickSupport = count
+                if i == 2 { kickDelta = dy; kickSupport = count }
+                else { hatDelta = dy; hatSupport = count }
                 // The display follows the foot; its gradual recentering is never pedal input.
                 let y = prior.y+dy+(center.y-prior.y)*0.04
                 points[i] = Point(x:center.x,y:min(1,max(0,y)))

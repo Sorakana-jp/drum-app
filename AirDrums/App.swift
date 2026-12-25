@@ -47,7 +47,8 @@ struct CameraView: UIViewRepresentable {
 
 struct Screen: View {
     @ObservedObject var model: Session
-    let colors: [Color] = [.cyan,.yellow,.orange]
+    let colors: [Color] = [.cyan,.yellow,.orange,.pink,.mint]
+    let labels = ["SN","HH","KD","CR","RD"]
     var body: some View {
         let d = model.view
         VStack(spacing:6) {
@@ -63,8 +64,12 @@ struct Screen: View {
                         let p = d.pads[i]
                         Capsule().fill(colors[i].opacity(d.flash.contains(i) ? 0.95 : 0.16))
                             .overlay(Capsule().stroke(colors[i],lineWidth:3))
-                            .frame(width:w*0.29,height:30)
+                            .frame(width:w*(i >= 3 ? 0.21 : 0.29),height:30)
                             .position(x:w*p.x,y:h*p.y)
+                        if i >= 3 {
+                            Text(labels[i]).font(.system(size:18,weight:.black))
+                                .position(x:w*p.x,y:h*p.y)
+                        }
                     }
                     ForEach(d.points.indices,id:\.self) { i in
                         if let p = d.points[i] {
@@ -75,9 +80,9 @@ struct Screen: View {
                 }.frame(width:w,height:h).position(x:geo.size.width/2,y:geo.size.height/2)
             }
             HStack {
-                ForEach([1,0,2],id:\.self) { i in
-                    Text("\(["SN","HH","KD"][i]) \(d.counts[i])")
-                        .font(.system(size:28,weight:.black,design:.rounded)).monospacedDigit()
+                ForEach(d.expanded ? [3,1,0,2,4] : [1,0,2],id:\.self) { i in
+                    Text("\(labels[i]) \(d.counts[i])")
+                        .font(.system(size:d.expanded ? 22 : 28,weight:.black,design:.rounded)).monospacedDigit()
                         .foregroundStyle(colors[i]).frame(maxWidth:.infinity)
                 }
             }
@@ -91,6 +96,9 @@ struct Screen: View {
                 }
             }.buttonStyle(.borderedProminent).controlSize(.large)
             HStack {
+                if d.canChangeKit {
+                    Button(d.expanded ? "基本3音に戻す" : "拡張5音を試す") { model.action(.changeKit) }
+                }
                 if let title = d.rateButton { Button(title) { model.action(.rate) } }
                 Button("ログ作成") { model.action(.save) }
                 if let log = d.log { ShareLink(item:log) { Text("CSVを共有") } }

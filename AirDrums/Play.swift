@@ -51,8 +51,8 @@ enum PedalInterval {
 }
 
 enum Drum: Int, CaseIterable {
-    case snare, hat, kick
-    var name: String { ["スネア","ハイハット","キック"][rawValue] }
+    case snare, hat, kick, crash, ride, openHat
+    var name: String { ["スネア","ハイハット","キック","クラッシュ","ライド","開ハット"][rawValue] }
 }
 struct Point {
     var x: Double
@@ -109,6 +109,14 @@ struct HatTap {
     var lifted = -10.0
     var wristY: Double?
 
+    func diagonal(_ pad: Point, tip: Point, time: Double, sinceHit: Double,
+                  lift: Double, lateral: Double, stride: Double) -> Bool {
+        // The fingers curl down and left while the wrist stops above the pad.
+        Self.repeatWindow.contains(sinceHit) && Self.liftWindow.contains(time-lifted)
+            && lift >= Self.liftDistance && pad.y-tip.y > Tune.nearPad && pad.y-tip.y < 0.05
+            && abs(tip.x-pad.x) < Tune.hatRange && lateral < -0.009 && abs(stride) < 0.003
+    }
+
     func matches(_ pad: Point, tip: Point, time: Double, sinceHit: Double,
                  lift: Double, drop: Double, speed: Double) -> Bool {
         let gap = pad.y-tip.y
@@ -135,13 +143,22 @@ struct Stroke {
     var correctedWrist: Point?
     var priorWrist: Point?, priorExposure = -1.0
     var wristReturn = false
+    var snareLift = SnareLift()
     var reason = "init"
     // A change of tracking coordinates is not a stroke or a rebound.
-    mutating func translate(_ correction: Point, wrist: Point? = nil, exposure: Double? = nil) {
+    mutating func translate(_ correction: Point, wrist: Point? = nil, exposure: Double? = nil,
+                            expanded: Bool = false) {
+        snareLift.candidate = nil
         wristReturn = false
         tap.wristY = nil
         // Compare distinct camera exposures, never repeated copies of one pose.
         if let wrist, let exposure, exposure > priorExposure {
+            if expanded, let priorWrist, exposure-priorExposure < Tune.wristGap,
+               correction.y < -Tune.wristShift,
+               (SnareLift.minimumRise...Tune.wristReach).contains(priorWrist.y-wrist.y),
+               abs(wrist.x-priorWrist.x) < SnareLift.maxSide {
+                snareLift.candidate = wrist
+            }
             if let priorWrist, exposure-priorExposure < Tune.wristGap,
                correction.y > Tune.wristShift && Tune.wristDrop.contains(wrist.y-priorWrist.y) {
                 wristReturn = true
@@ -158,12 +175,15 @@ struct Stroke {
         top += correction.y; bottom += correction.y; origin += correction.x
     }
     mutating func step(_ p: Point, _ t: Double, _ pad: Point?, _ rise: Double,
-                       hat: Bool = false) -> Point? {
-        defer { last = p; time = t; correctedWrist = nil; wristReturn = false; tap.wristY = nil }
+                       hat: Bool = false, expanded: Bool = false, cymbal: Bool = false) -> Point? {
+        defer {
+            last = p; time = t; correctedWrist = nil; wristReturn = false; tap.wristY = nil
+            snareLift.candidate = nil
+        }
         reason = "init"
         let dt = t - time
         guard let old = last, dt > 0, dt < Tune.maxGap, old.distance(p) < 0.13 else {
-            priorSpeed = 0; lastHitWasHat = nil; strongSnare = false; tap = HatTap()
+            priorSpeed = 0; lastHitWasHat = nil; strongSnare = false; tap = HatTap(); snareLift = SnareLift()
             top = p.y; bottom = p.y; origin = p.x; fastest = 0; armed = true; lifted = -10
             return nil
         }
@@ -175,13 +195,23 @@ struct Stroke {
         }
         if v < -Tune.liftSpeed { lifted = t }
         bottom = max(bottom,p.y)
+        let snare = !hat && !cymbal
         if !armed {
             reason = "rebound"
-            guard bottom - p.y >= rise * Tune.rebound else { return nil }
+            if bottom - p.y < rise * Tune.rebound {
+                if expanded && snare && lastHitWasHat == false && t-fired > Tune.recoveryGap,
+                   let pad, snareLift.confirm(p,from:old,pad:pad,time:t,wristTime:priorExposure,rise:rise,speed:v) {
+                    strongSnare = snareLift.peak >= Tune.strongSnareSpeed
+                    snareLift = SnareLift(); fired = t; reason = "liftReturn"
+                    return p
+                }
+                if hat || cymbal { snareLift = SnareLift() }
+                return nil
+            }
             // A sideways patch jump during a downswing is not a new hat lift.
             if hat && v < 0 && bottom-p.y < Tune.hatRebound
                 && abs(p.x-old.x) > Tune.hatSideRatio*(old.y-p.y) { return nil }
-            armed = true; top = p.y; origin = p.x; fastest = 0
+            armed = true; top = p.y; origin = p.x; fastest = 0; snareLift = SnareLift()
         }
         // Evaluate the last downward sample before a sharp reversal clears the stroke.
         let reversing = v < -0.04
@@ -193,7 +223,7 @@ struct Stroke {
         let tip = reversing ? old : p
         let drop = tip.y - top
         // A wrist correction can confirm an observed lift and partial descent, never fire alone.
-        if !hat, let pad, let wrist = correctedWrist, t-fired > Tune.recoveryGap,
+        if snare, let pad, let wrist = correctedWrist, t-fired > Tune.recoveryGap,
            t-lifted < Tune.liftAge {
             let partial = v >= 0 && drop >= Tune.snareTravel
                 && abs(wrist.y-pad.y) < Tune.nearPad && abs(p.y-pad.y) < Tune.snareReach
@@ -218,7 +248,7 @@ struct Stroke {
         guard full || small else { return nil }
         // A hand settling onto the knee can cross the snare twice. Keep the
         // stroke armed so an accelerating follow-up can still fire immediately.
-        if !hat && pad != nil && strongSnare && t-fired < Tune.snareSettleTime
+        if snare && pad != nil && strongSnare && t-fired < Tune.snareSettleTime
             && fastest < Tune.snareSettleSpeed {
             reason = "settle"; return nil
         }
@@ -229,7 +259,7 @@ struct Stroke {
             // Extend prediction only on repeated hits with two clear downward samples.
             let lead = min(rise, max(0,v)*Tune.lead)
             let crossing = old.y < pad.y && p.y+lead >= pad.y && v > Tune.hitSpeed
-            let early = lastHitWasHat == hat && priorWasHat == hat
+            let early = !cymbal && lastHitWasHat == hat && priorWasHat == hat
                 && t-fired < (hat ? Tune.hatRepeat : Tune.snareRepeat)
                 && t-lifted < Tune.liftAge && dt <= Tune.predictionFrame
                 && priorSpeed > (hat ? Tune.hatPriorSpeed : Tune.snarePriorSpeed)
@@ -240,19 +270,24 @@ struct Stroke {
                                     v*(hat ? Tune.hatLead : Tune.snareLead))
             // Keep the narrow band for small movements.
             let tolerance = hat && drop >= Tune.hatSwing ? Tune.hatRange : Tune.nearPad
-            let shortSnare = !hat && tip.y < pad.y && t-lifted < Tune.liftAge && drop >= Tune.snareSwing
+            let shortSnare = snare && tip.y < pad.y && t-lifted < Tune.liftAge && drop >= Tune.snareSwing
             let near = abs(tip.y-pad.y) <= (shortSnare ? Tune.snareReach : tolerance)
             if full && crossing { reason = "plane" }
             else if full && slowing && near { reason = "brake" }
             else if small { reason = "tap" }
             else if early { reason = "lead" }
+            else if expanded && hat && full && !near && lastHitWasHat == true
+                && v <= 0 && fastest > HatTap.liftSpeed
+                && tap.diagonal(pad,tip:tip,time:t,sinceHit:t-fired,lift:bottom-top,
+                                lateral:tip.x-origin,stride:p.x-old.x) { reason = "diagonal" }
             else { return nil }
         } else {
             guard slowing else { return nil }
             reason = "register"
         }
-        lastHitWasHat = hat && pad != nil
-        strongSnare = !hat && pad != nil && fastest >= Tune.strongSnareSpeed
+        // A supplemental hit must not widen prediction for the next stroke.
+        lastHitWasHat = reason == "diagonal" ? nil : (hat && pad != nil)
+        strongSnare = snare && pad != nil && fastest >= Tune.strongSnareSpeed
         fired = t; armed = false; bottom = max(old.y,p.y)
         return v < 0 ? old : p
     }
@@ -309,25 +344,43 @@ struct KickCycle {
 }
 
 struct Kit {
+    let expanded: Bool
+    var hatPedal = HatPedal()
     var kick = KickCycle()
     var pads: [Point] = []
     var strokes = Array(repeating: Stroke(), count: 3)
     var samples: [Point] = []
-    var counts = [0,0,0]
+    var counts: [Int]
+    init(expanded: Bool = false) {
+        self.expanded = expanded
+        counts = Array(repeating:0,count:expanded ? 5 : 3)
+    }
     var index: Int { pads.count }
     var playing: Bool { index == 3 }
+    var cymbals: Cymbals? {
+        expanded && playing ? Cymbals(snare:pads[0],hat:pads[1]) : nil
+    }
+    var visiblePads: [Point] {
+        guard let cymbals else { return pads }
+        return pads + [cymbals.crash,cymbals.ride]
+    }
     var error = ""
     var selected = [-1,-1,-1]
     mutating func reset(_ back: Bool) {
-        kick = KickCycle()
+        kick = KickCycle(); hatPedal = HatPedal()
         if back && !pads.isEmpty { pads.removeLast() }
-        samples = []; error = ""; counts = [0,0,0]
+        samples = []; error = ""; counts = Array(repeating:0,count:expanded ? 5 : 3)
         strokes = Array(repeating: Stroke(), count: 3)
     }
     mutating func process(_ tracks: [Point?], _ t: Double, kickDelta: Double? = nil,
-                          pedalWaiting: Bool = false) -> [(Int,Drum)] {
+                          pedalWaiting: Bool = false, hatDelta: Double? = nil,
+                          hatWaiting: Bool = false) -> [(Int,Drum)] {
+        // The pedal is sampled before either hand, even when all four limbs move.
+        if expanded && playing && !hatWaiting { hatPedal.step(hatDelta,t) }
+        let extra = cymbals
         var hits: [(Int,Drum)] = []
         for i in 0..<3 {
+            let previous = selected[i]
             selected[i] = -1
             guard let p = tracks[i] else {
                 if i == 2 { kick.clear() }
@@ -338,6 +391,7 @@ struct Kit {
             let target: Int
             if !playing { target = index }
             else if foot { target = 2 }
+            else if let cymbal = extra?.target(p) { target = cymbal.rawValue }
             else {
                 target = pads[0].distance(p) <= pads[1].distance(p) ? 0 : 1
                 let reach = target == 1 && p.y < pads[1].y ? Tune.hatReach : 0.105
@@ -345,8 +399,14 @@ struct Kit {
                     strokes[i] = Stroke(); continue
                 }
             }
+            if previous != target && (previous >= 3 || target >= 3) {
+                // Do not carry a swing between a cymbal and a different pad.
+                let fired = strokes[i].fired
+                strokes[i] = Stroke(); strokes[i].fired = fired
+            }
             selected[i] = target
-            let rise = Tune.rise * [1.25,0.75,0.6][target] * (playing ? Tune.shortStroke : 1)
+            // The rise also caps prediction. Use the same cap on both cymbals.
+            let rise = Tune.rise * [1.25,0.75,0.6,1.25,1.25][target] * (playing ? Tune.shortStroke : 1)
             let hit: Point
             if foot {
                 if pedalWaiting { strokes[i].reason = "wait"; continue }
@@ -355,12 +415,19 @@ struct Kit {
                 guard triggered else { continue }
                 hit = p
             } else {
-                guard let point = strokes[i].step(p,t,playing ? pads[target] : nil,rise,
-                                                  hat:target == 1) else { continue }
+                let pad: Point?
+                if target == Drum.crash.rawValue { pad = extra?.crash }
+                else if target == Drum.ride.rawValue { pad = extra?.ride }
+                else { pad = playing ? pads[target] : nil }
+                guard let point = strokes[i].step(p,t,pad,rise,hat:target == 1,
+                                                  expanded:expanded,cymbal:target >= 3) else { continue }
                 hit = point
             }
             let drum = Drum.allCases[target]
             if playing { counts[target] += 1; hits.append((i,drum)); continue }
+            if expanded && index < 2 && !(0.21...0.72).contains(hit.x) {
+                error = "左右にシンバルの空間を残して"; continue
+            }
             if index == 1 && hit.distance(pads[0]) < Tune.hatSeparation {
                 error = "スネアから離して"; continue
             }

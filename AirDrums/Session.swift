@@ -10,6 +10,7 @@ struct Display {
     var flash: [Int] = []
     var log: URL?
     var rateButton: String?
+    var expanded = false, canChangeKit = false
 }
 
 final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
@@ -118,19 +119,22 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         rateError = false; restoreStandard = false
         formatChanged = now(); epoch = formatChanged; lastFrame = formatChanged
         frames = 0; analyzed = 0; rates = ""; lastPose = 0
-        kit = Kit()
+        kit = Kit(expanded:kit.expanded)
     }
     private func waitForSeat() {
         gate = Gate(); ready = false; tracker = Tracker(); pose = Pose(time:-1)
         kit.reset(false); flash = []; lastUI = 0
     }
-    enum Action { case back, retry, all, clear, save, rate }
+    enum Action { case back, retry, all, clear, save, rate, changeKit }
     func action(_ a: Action) {
         queue.async {
             switch a {
             case .back: self.kit.reset(true)
             case .retry: self.kit.reset(self.kit.playing)
-            case .all: self.kit = Kit()
+            case .all: self.kit = Kit(expanded:self.kit.expanded)
+            case .changeKit:
+                guard self.active, self.kit.index == 0, self.kit.samples.isEmpty else { return }
+                self.kit = Kit(expanded:!self.kit.expanded)
             case .rate:
                 guard self.active, self.kit.index == 0, self.kit.samples.isEmpty else { return }
                 do { try self.switchRate() }
@@ -138,7 +142,7 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             case .clear: self.lines.removeAll(keepingCapacity:true)
             case .save:
                 let url = FileManager.default.temporaryDirectory.appendingPathComponent("AirDrums-\(Int(Date().timeIntervalSince1970)).csv")
-                let header = "pts,arrival,posePTS,poseStart,poseEnd,trackStart,trackEnd,decision,scheduled,io,drops,stage,hits,row,hand0,hand1,foot,pads,kickDelta,kickLift,kickDrop,poseHands,shifts,kickSupport,audioTarget,outputLatency,requestedFPS,frameHeight,pedalWait\n"
+                let header = "pts,arrival,posePTS,poseStart,poseEnd,trackStart,trackEnd,decision,scheduled,io,drops,stage,hits,row,hand0,hand1,foot,pads,kickDelta,kickLift,kickDrop,poseHands,shifts,kickSupport,audioTarget,outputLatency,requestedFPS,frameHeight,pedalWait,expanded,leftFoot,hatDelta,hatSupport,hatWait,hatOpen\n"
                 let data = self.lines
                 DispatchQueue.global().async {
                     do {
@@ -182,27 +186,32 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         let seat = fresh ? pose.seat : nil
         let refresh = t-lastUI > Tune.uiPeriod
         var d = Display()
+        d.expanded = kit.expanded
         if !ready {
             let n = gate.update(seat,t)
             d.title = seat == nil ? (fresh ? pose.message : "全身を映して") : "あと \(n) 秒"
             d.detail = seat == nil ? "頭から足先まで" : "そのまま静止"
+            if kit.expanded && seat != nil { d.detail = "両足を床につけて静止" }
             d.points = fresh ? pose.points.map { Optional($0) } : []
             if n == 0 { ready = true; tracker = Tracker() }
         } else if !fresh || pose.points.isEmpty {
             d.title = "手足を見せて"; d.detail = "追跡を一時停止"
             tracker = Tracker(); kit.strokes = Array(repeating:Stroke(),count:3)
+            kit.hatPedal = HatPedal()
         } else {
             let start = now()
-            let tracks = tracker.move(image,t,pose,fast:fast)
+            let tracks = tracker.move(image,t,pose,fast:fast,expanded:kit.expanded && kit.playing)
             let end = now()
             analyzed += 1
             let stage = kit.index
             for i in 0..<2 {
-                kit.strokes[i].translate(tracker.offsets[i],wrist:pose.points[i],exposure:pose.time)
+                kit.strokes[i].translate(tracker.offsets[i],wrist:pose.points[i],exposure:pose.time,
+                                         expanded:kit.expanded && kit.playing)
             }
-            let hits = kit.process(tracks,t,kickDelta:tracker.kickDelta,pedalWaiting:tracker.pedalWaiting)
+            let hits = kit.process(tracks,t,kickDelta:tracker.kickDelta,pedalWaiting:tracker.pedalWaiting,
+                                   hatDelta:tracker.hatDelta,hatWaiting:tracker.hatWaiting)
             let decision = now()
-            let target = sound.play(hits)
+            let target = sound.play(hits,hatOpen:kit.hatPedal.open)
             let scheduled = target == nil ? "" : String(now())
             if !hits.isEmpty { lastHit = t; flash = hits.map { $0.1.rawValue } }
             let codes = hits.map { "\($0.0)-\($0.1.rawValue)" }.joined(separator:"|")
@@ -214,26 +223,32 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                     guard let p = tracks[i] else { return "missing" }
                     return "\(xy(p)):\(kit.selected[i]):\(kit.strokes[i].reason)"
                 }.joined(separator:",")
-                let pads = kit.pads.map(xy).joined(separator:"|")
+                let pads = kit.visiblePads.map(xy).joined(separator:"|")
                 let delta = tracker.kickDelta.map { String($0) } ?? ""
                 let pedal = "\(delta),\(kit.kick.lift),\(kit.kick.drop)"
                 let anchors = pose.points.prefix(2).map(xy).joined(separator:"|")
                 let shifts = tracker.offsets.map(xy).joined(separator:"|")
                 let audio = target.map { "\(AVAudioTime.seconds(forHostTime:$0.hostTime)),\(sound.outputLatency)" } ?? ","
                 let capture = "\(requestedFPS),\(CVPixelBufferGetHeightOfPlane(image,0)),\(tracker.pedalWaiting ? 1 : 0)"
-                lines.append("\(t),\(arrival),\(pose.time),\(poseStart),\(poseEnd),\(start),\(end),\(decision),\(scheduled),\(sound.io),\(lost),\(stage),\(codes),\(lines.count+1),\(trace),\(pads),\(pedal),\(anchors),\(shifts),\(tracker.kickSupport),\(audio),\(capture)")
+                let left = tracks[3].map(xy) ?? "missing"
+                let travel = tracker.hatDelta.map { String($0) } ?? ""
+                let hats = "\(kit.expanded ? 1 : 0),\(left),\(travel),\(tracker.hatSupport),\(tracker.hatWaiting ? 1 : 0),\(kit.hatPedal.open ? 1 : 0)"
+                lines.append("\(t),\(arrival),\(pose.time),\(poseStart),\(poseEnd),\(start),\(end),\(decision),\(scheduled),\(sound.io),\(lost),\(stage),\(codes),\(lines.count+1),\(trace),\(pads),\(pedal),\(anchors),\(shifts),\(tracker.kickSupport),\(audio),\(capture),\(hats)")
             }
             d.points = tracks
             d.playing = kit.playing
             if kit.playing {
                 d.title = "演奏中"
-                if refresh { d.detail = sound.route }
+                if refresh {
+                    let state = kit.hatPedal.open ? "HH 開" : "HH 閉"
+                    d.detail = kit.expanded ? "\(state)   \(sound.route)" : sound.route
+                }
             } else {
                 let i = kit.index
                 d.title = "\(Drum.allCases[i].name) \(kit.samples.count)/\(Tune.targets[i])"
                 d.detail = kit.error.isEmpty ? ["左右交互に叩く","左側を右手で刻む","右つま先を踏み下ろす"][i] : kit.error
             }
-            if tracks.prefix(3).contains(where:{ $0 == nil }) { d.detail = "手足の位置を確認" }
+            if tracks.prefix(kit.expanded ? 4 : 3).contains(where:{ $0 == nil }) { d.detail = "手足の位置を確認" }
         }
         if arrival-epoch >= 1 {
             let span = arrival-epoch
@@ -241,9 +256,10 @@ final class Session: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             frames = 0; analyzed = 0; epoch = arrival
         }
         if refresh {
-            lastUI = t; d.stats = "\(rates)  #\(lines.count)"; d.counts = kit.counts; d.pads = kit.pads
+            lastUI = t; d.stats = "\(rates)  #\(lines.count)"; d.counts = kit.counts; d.pads = kit.visiblePads
             if fast { d.stats = "120設定  " + d.stats }
             if kit.index == 0 && kit.samples.isEmpty {
+                d.canChangeKit = true
                 if standardFormat != nil && fastFormat != nil {
                     d.rateButton = fast ? "60fpsに戻す" : "120fpsを試す"
                     if rateError { d.detail = "映像の切替に失敗" }

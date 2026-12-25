@@ -37,6 +37,8 @@ import Foundation
         checkPedalPair()
         checkShallowKick()
         checkCaptureIntervals(kit)
+        checkExpandedKit()
+        checkHandRecovery()
         checkLateBrake()
         checkWristReturn()
         checkHands(kit)
@@ -110,6 +112,83 @@ import Foundation
         precondition(kit.process(handsUp,30).isEmpty)
         precondition(kit.process(kit.pads,30+short,pedalWaiting:true).count == 2)
         precondition(kit.counts == [1,1,0])
+    }
+    static func checkExpandedKit() {
+        let sn = Point(x:0.40,y:0.58), hh = Point(x:0.38,y:0.44), kd = Point(x:0.62,y:0.86)
+        func up(_ p: Point) -> Point { Point(x:p.x,y:p.y-0.04) }
+        var kit = Kit(expanded:true)
+        kit.pads = [sn,hh,kd]
+        let pads = kit.visiblePads
+        precondition(kit.playing && pads.count == 5 && kit.index == 3)
+        let crash = pads[3], ride = pads[4]
+        precondition(kit.cymbals?.target(crash) == .crash && kit.cymbals?.target(ride) == .ride)
+        precondition(kit.cymbals?.target(sn) == nil && kit.cymbals?.target(up(hh)) == nil)
+        let high = [up(crash),up(ride),kd]
+        precondition(kit.process(high,1,kickDelta:0,hatDelta:0).isEmpty)
+        precondition(kit.process(high,1.02,kickDelta:-0.003,hatDelta:-0.003).isEmpty)
+        precondition(kit.process(high,1.04,kickDelta:-0.003,hatDelta:-0.003).isEmpty)
+        precondition(kit.hatPedal.open)
+        let hit = kit.process([crash,ride,kd],1.06,kickDelta:0.004,hatWaiting:true)
+        precondition(hit.map { $0.1 } == [.crash,.ride,.kick] && kit.hatPedal.open)
+        precondition(kit.counts == [0,0,1,1,1])
+        precondition(kit.process([up(sn),up(hh),kd],1.11,kickDelta:0,hatDelta:0).isEmpty)
+        let closed = kit.process([sn,hh,kd],1.16,kickDelta:0,hatDelta:0.004)
+        precondition(!kit.hatPedal.open && closed.map { $0.1 } == [.snare,.hat])
+        precondition(kit.counts == [1,1,1,1,1])
+        for fps in [60.0,120.0] {
+            kit.reset(false)
+            precondition(kit.process(high,1).isEmpty)
+            let near = [Point(x:crash.x,y:crash.y-0.01),Point(x:ride.x,y:ride.y-0.01),kd]
+            let together = kit.process(near,1+1/fps)
+            precondition(together.map { $0.1 } == [.crash,.ride])
+            precondition(kit.process([crash,ride,kd],1+2/fps).isEmpty)
+        }
+        kit.reset(true)
+        precondition(!kit.playing && kit.index == 2 && kit.visiblePads.count == 2)
+        precondition(kit.expanded && kit.counts == [0,0,0,0,0])
+
+        var pedal = HatPedal()
+        pedal.step(0,2)
+        pedal.step(-0.008,2.02)
+        pedal.step(0.008,2.04)
+        precondition(!pedal.open)
+        pedal.step(-0.003,2.06); pedal.step(-0.003,2.08)
+        for i in 1...120 { pedal.step(0,2.08+Double(i)/60) }
+        precondition(pedal.open)
+        pedal.step(nil,4.1)
+        precondition(!pedal.open)
+        pedal.step(-0.0025,4.12); pedal.step(-0.0025,4.14)
+        precondition(pedal.open)
+        pedal.step(1.0/1280,4.16); pedal.step(1.0/1280,4.18); pedal.step(2.0/1280,4.20)
+        precondition(!pedal.open)
+    }
+    static func checkHandRecovery() {
+        let pad = Point(x:0.4,y:0.58)
+        for expanded in [false,true] {
+            var sn = Stroke()
+            func sample(_ y: Double, _ t: Double) -> Bool {
+                sn.step(Point(x:0.4,y:y),t,pad,0.011,expanded:expanded) != nil
+            }
+            precondition(!sample(0.53,1) && sample(0.58,1.02))
+            for j in 1...6 {
+                let t = 1.02+Double(j)*0.05
+                sn.translate(Point(x:0,y:0),wrist:pad,exposure:t-0.03,expanded:expanded)
+                precondition(!sample(0.58,t))
+            }
+            sn.translate(Point(x:0,y:-0.012),wrist:Point(x:0.4,y:0.555),exposure:1.32,expanded:expanded)
+            precondition(!sample(0.568,1.35) && !sample(0.573,1.36))
+            precondition(sample(0.578,1.37) == expanded)
+            precondition(!sample(0.582,1.38))
+            var hh = Stroke()
+            func hat(_ x: Double, _ y: Double, _ t: Double) -> Bool {
+                hh.step(Point(x:x,y:y),t,Point(x:0.40,y:0.44),0.0065,hat:true,expanded:expanded) != nil
+            }
+            precondition(!hat(0.4,0.41,2) && hat(0.4,0.44,2.02))
+            precondition(!hat(0.4,0.389,2.11) && !hat(0.4,0.389,2.17))
+            precondition(!hat(0.394,0.393,2.19) && !hat(0.387,0.398,2.21))
+            precondition(hat(0.387,0.398,2.23) == expanded)
+            precondition(!hat(0.387,0.398,2.25))
+        }
     }
     static func checkStillFoot(_ original: Kit,_ foot: Point) {
         var kit = original
