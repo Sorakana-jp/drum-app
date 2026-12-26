@@ -19,12 +19,16 @@ struct Cymbals {
         rightLimit = right + min(0.14,(ride.x-right)*0.55)
     }
 
-    func target(_ p: Point) -> Drum? {
+    func target(_ p: Point, continuingCrash: Bool = false) -> Drum? {
         let inCrashLane = upperLimit.map { p.y <= $0 } ?? (p.x < leftLimit)
-        if inCrashLane && abs(p.x-crash.x) <= 0.105
-            && (-0.13...0.075).contains(p.y-crash.y) { return .crash }
+        let inCrashBand = inCrashLane && (-0.13...0.075).contains(p.y-crash.y)
+        if inCrashBand && abs(p.x-crash.x) <= 0.105 { return .crash }
         if p.x > rightLimit && abs(p.x-ride.x) <= 0.125
             && (-0.13...0.085).contains(p.y-ride.y) { return .ride }
+        // Finish a diagonal overhead stroke only in otherwise unclaimed space.
+        if continuingCrash && upperLimit != nil && inCrashBand && abs(p.x-crash.x) <= 0.130 {
+            return .crash
+        }
         return nil
     }
 }

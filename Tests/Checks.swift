@@ -38,6 +38,7 @@ import Foundation
         checkShallowKick()
         checkCaptureIntervals(kit)
         checkExpandedKit()
+        checkRideReturn()
         checkHandRecovery()
         checkLateBrake()
         checkWristReturn()
@@ -113,6 +114,29 @@ import Foundation
         precondition(kit.process(kit.pads,30+short,pedalWaiting:true).count == 2)
         precondition(kit.counts == [1,1,0])
     }
+    static func checkRideReturn() {
+        let pad = Point(x:0.70,y:0.55)
+        let rise = Tune.rise * 1.25 * Tune.shortStroke
+        func returns(_ x: Double, ride: Bool = true, initial: Bool = true, wait: Int = 0) -> Bool {
+            var stroke = Stroke()
+            func sample(_ x: Double, _ y: Double, _ t: Double) -> Bool {
+                stroke.step(Point(x:x,y:y),t,pad,rise,cymbal:true,ride:ride) != nil
+            }
+            precondition(!sample(x,0.515,0))
+            if initial { precondition(sample(x,0.55,0.02)) }
+            precondition(!sample(x,0.51,0.08))
+            for j in 0...wait { precondition(!sample(x,0.495,0.14+Double(j)*0.08)) }
+            let t = 0.14+Double(wait)*0.08
+            precondition(!sample(x+0.03,0.5045,t+0.03))
+            let hit = sample(x+0.03,0.5045,t+0.06)
+            precondition(!sample(x+0.03,0.5045,t+0.08))
+            return hit
+        }
+        precondition(returns(0.70))
+        precondition(!returns(0.78) && !returns(0.70,ride:false))
+        precondition(!returns(0.70,initial:false) && !returns(0.70,wait:8))
+    }
+
     static func checkExpandedKit() {
         let sn = Point(x:0.40,y:0.58), hh = Point(x:0.38,y:0.44), kd = Point(x:0.62,y:0.86)
         func up(_ p: Point) -> Point { Point(x:p.x,y:p.y-0.04) }
@@ -151,6 +175,23 @@ import Foundation
         }
         precondition(kit.playing && kit.stage == 3)
         kit.reset(false)
+        var sweep = kit
+        let edge = Point(x:0.49,y:crash.y)
+        precondition(sweep.cymbals?.target(edge) == nil)
+        precondition(sweep.cymbals?.target(edge,continuingCrash:true) == .crash)
+        let tight = Cymbals(snare:sn,hat:hh,crash:crash,ride:Point(x:0.51,y:0.40))
+        precondition(tight.target(edge,continuingCrash:true) == .ride)
+        var diagonal = kit
+        precondition(diagonal.process([Point(x:0.46,y:0.31),nil,kd],1).isEmpty)
+        precondition(diagonal.process([edge,nil,kd],1.03).map { $0.1 } == [.crash])
+        precondition(sweep.process([up(crash),nil,kd],1).isEmpty)
+        precondition(sweep.process([crash,nil,kd],1.02).map { $0.1 } == [.crash])
+        precondition(sweep.process([up(hh),up(hh),kd],1.08).isEmpty)
+        // The other hand remains free to hit the hat during the follow-through.
+        let single = sweep.process([hh,hh,kd],1.12)
+        precondition(single.count == 1 && single[0].0 == 1 && single[0].1 == .hat)
+        precondition(sweep.process([up(hh),nil,kd],1.16).isEmpty)
+        precondition(sweep.process([hh,nil,kd],1.20).map { $0.1 } == [.hat])
         var four = kit
         let raised = [up(sn),up(hh),kd]
         _ = four.process(raised,5,kickDelta:0,toeImage:lifted)
